@@ -1,41 +1,46 @@
 # Class Timer
 
-A classroom timer for teachers, built for projecting during lessons.
+A classroom, student presentation, and senior conference timer built for tablets (such as Samsung Galaxy Tab) and classroom projectors.
 
 **Live app:** https://hash-wa.github.io/class-timer/
 
 ## What it does
 
-- **Auto-starts at class time, on the right days.** Configure one or more classes with preset start times (e.g. 9:40, 10:50, 12:00) and which days of the week each one meets — a Tuesday/Thursday class won't auto-start or show as "missed" on a Monday. When the wall clock reaches a class's start time on one of its scheduled days, its timer begins automatically — even if you open the page a few minutes late, it picks up in the right place. On a day it doesn't meet, the countdown points to its next scheduled day instead ("Starts Wednesday in...").
-- **One segmented progress bar for the whole class, live.** The bar is divided into a segment per activity. Each segment shows the activity's name and its live duration (with seconds as a small top-aligned group) in its middle; the boundary times between activities sit above the bar to the minute (no seconds there, to keep them uncluttered). Running long or adding time cascades backward from the end of the class: the last activity gives up time first, and only once it's down to zero does the one before it start giving up time too, and so on — so the bar always keeps spanning the full class. Finishing early works the same way in reverse, growing the last activity. The current segment's own width also grows live if it runs over (instead of staying frozen at its planned size and jumping once you advance), fills as it runs, turns amber for the final stretch, and blinks when time is up (with an optional chime) until you press the round **▸** button — which you can also press early to move on ahead of schedule.
-- **Big countdown, fixed in place and front and center.** The large countdown for the current (or next) activity always sits in the same spot, whether the class hasn't started, is running, or between activities, and shows its seconds as a smaller group whose top edge lines up exactly with the main digits' top edge (clock-style, e.g. big "4" with a small "32" perched beside it). While an activity runs, a small, muted countdown for how much time is left in the *whole class* sits off to the side — it disappears on the last activity, since that activity's own countdown already is the class's remaining time at that point. The live clock next to the class name is also fixed in place, centered on the header regardless of how long the class name is, and shows its own seconds the same small way.
-- **Class window and drift.** Its scheduled start–end window appears right next to the class name before it starts, switching to the actual window once running (which can differ if time gets added or lost along the way), with a note underneath for how far ahead of or behind plan you are.
-- **Stay on plan.** **◂ Back** (or ←) undoes an accidental advance and restores the previous activity's clock. The round **−1** (red) **/ +1 / +5** (green) time buttons — soft-tinted circles the same size as the Next Activity button, each with a clean drawn +/- icon and a small minute badge — or number keys **1-9** (add) and **Shift+1-9** (subtract) stretch or shave the current activity when class runs long, cascading the change through later activities the same way an overrun does. Adding time is always capped so the class can never run past its own end: the +1/+5 buttons grey out once there's nothing left to take, and the same cap applies to the keyboard shortcuts even though they aren't gated by a disabled button.
-- **Activity sets.** Activities (name + duration) are grouped into reusable sets. Different classes can use different sets, and multiple classes can share the same set with different start times.
-- **Sync across computers.** Classes, activity sets, and run history can stay identical on every computer, using a private GitHub Gist as the shared copy. Paste a GitHub token (Setup → Sync) on each computer and they find the same Gist automatically — no Gist ID to copy around. Settings use last-write-wins (whichever computer saved last); history merges additively. Pulls happen on load and whenever the tab becomes visible again; pushes are debounced after edits and after each finished run. If a sync attempt fails (expired token, offline, etc.) a small red dot appears on the **⚙ Setup** button — hover it for the reason — and clears itself the next time sync succeeds. This is entirely optional — everything works locally without it.
-- **Run history.** Every time a class reaches its last activity, a record is kept: actual start/end times, how far ahead or behind schedule it finished, and each activity's planned vs. actual duration. Open it from the 🕓 button in the top bar. Records can be deleted individually and sync along with settings if Sync is connected.
+- **Room-filling countdown, adaptive phase aura & pill-segmented timeline.** The main countdown sits optically centered (`text-box-trim`) inside a frosted obsidian glass stage whose subtle ambient glow shifts smoothly with pacing (indigo/cyan cruising, cyan Q&A, warm amber warning, crimson overdue, calm slate paused). A single centered header capsule (`Fri, Dec 4 | 10:54³¹ PM | Class Left 39⁰¹`) pairs with a pill-segmented progress bar and fixed right-rail controls (`>` / `<` / `⏸`).
+- **6 selectable progress bar styles + Daily Random.** Choose your favorite fill style in **Setup → Display**—**Luminous** (specular glow), **Liquid** (undulating wave edge), **Grain** (stippled shimmer), **Bands** (stepped ribbons), **Threads** (luminous fibers), or **Minimal**—or leave **Daily Random** enabled to automatically rotate to a fresh style every calendar day (never repeating two days in a row, with a one-tap **↻ Try another** reroll). Syncs live to the Pop-Out Display window and freezes cleanly when paused or with `prefers-reduced-motion`.
+- **Installable PWA & offline reliability.** Install directly to your Samsung Galaxy Tab or laptop home screen (`manifest.webmanifest` + `sw.js` service worker). Runs fully offline if campus Wi-Fi drops, displays a calm `Offline` indicator in the top bar, and automatically flushes queued Gist edits when connectivity returns.
+- **Silent-room visual flash signals.** Optional border sweep animation (amber at pre-end warning, crimson at `0:00` and total cap) works even when sound is muted and mirrors directly to the Pop-Out Display Window. Toggle in Setup → Display.
+- **On-stage Quick Plan with Week-Ahead scheduling & drag-to-resize.** Click **Plan** (or press **P**) right inside any class to plan live while watching the segmented bar update above:
+  - **Week-ahead date-pinned plans (`Plan for:`):** Pick `Default`, one of your next upcoming class meeting dates, or any calendar date to schedule special lectures, reviews, or presentation days in advance. Overrides sync to your GitHub Gist and activate automatically on that date.
+  - **Drag-to-resize progress bar dividers:** While Quick Plan is open on today's regular class plan, drag any divider directly on the progress bar (touch or mouse) to rebalance adjacent activity durations in real time.
+  - **First-class `Rest` (Fill remaining) duration:** Mark any activity (e.g., `ICA`) as **★ Rest** so it automatically expands or shrinks to fill the remaining class window.
+  - **One-line Quick Type:** Type `logi 5, kahoot 10, ICA *` and press Enter to build a full class plan in seconds.
+  - **Smart suggestions & multi-section apply:** One-tap chips from your run history plus checkboxes to apply a default or date-pinned plan across multiple sections at once.
+- **Presentation Day mode (`Announcements + N × (X Talk + Y Q&A)`).** Switch any class (or a specific future date) to **Presentation Day** inside Quick Plan:
+  - **Paste a list & Shuffle order:** Paste one team or student per line (optionally `Team Alpha — Smart Grid`) from your LMS/roster to populate all groups in one step, and tap **Shuffle order** to randomize who presents first.
+  - **Linked Talk & Q&A budget with live Buffer:** Both Talk and Q&A can run past `0:00` if needed; running over `X` shrinks Q&A in real time toward the `X + Y` cap, and finishing early updates the progress bar and live **Buffer** segment immediately.
+  - **Toggleable unused-time roll-over & handoff pause:** Roll unused talk minutes into Q&A (or keep Q&A strictly capped at `Y`), pause cleanly between groups with **Skip**, and reorder groups with `↑`/`↓`.
+- **Senior Conferences mode (`20m` Talk + `5m` Q&A + Advisor Intro).** Dedicated **Senior Conference** chips sit beside your classes for thesis/capstone sessions:
+  - **Built-in Advisor Intro Stage:** Read speaker name, talk title, and private intro bullets directly on your tablet—notes automatically hide when Talk starts.
+  - **Hands-free auto-start:** Choose **Walk-away Delay** (`5s / 10s / 15s`), **Timed Intro**, opt-in **Voice Cue** (Chrome/Edge Web Speech API with 3s cancelable grace countdown), or a **scheduled start time**.
+  - **Clean Pop-Out Display Window:** Synced audience/projector window via `BroadcastChannel` showing Welcome Slide → Giant Timer + visual flashes without exposing private notes or controls.
+- **Independent Ad-Hoc Quick Timer (`Q`).** Launch a standalone countdown (`1m / 2m / 3m / 5m / 10m / 15m` or custom minutes & label) for pop quizzes, pair-share discussions, or breaks without pausing or touching your running class schedule. Closing keeps it ticking in the background with a live indicator dot in the top bar.
+- **Run History Insights & CSV Export.** Review completed runs with class & type filters, on-time percentage (`±2m`), average finish drift, planned-vs-median-actual pacing per activity, and one-click **Export CSV**.
+- **Cross-device GitHub Gist sync.** Use the top-bar **Sync** pill (or Setup → Sync) for automatic two-way sync across home, laptop, and tablet (`class-timer-data.json`), or paste just a Gist URL on a shared classroom PC for safe read-only pickup.
 
-## Usage
+## Keyboard & Remote Shortcuts
 
-1. Open the app and click **⚙ Setup**.
-2. Create an activity set (list of activities with durations in minutes).
-3. Add classes: name, start time, duration (blank = sum of activities), an activity set, and which days it meets (defaults to every day — tap a day letter to toggle it off).
-4. Leave the page open — each class starts on its own at its start time on its scheduled days. Press **Next Activity** (or Space / → / N) to advance.
-
-Once a class's window for one of its scheduled days has fully passed, the app counts down to its next scheduled occurrence instead of showing elapsed time. Classes not meeting today appear dimmed in the class-switcher chips, and a small pulsing dot marks whichever class is currently running — so you can tell it's still going even while looking at a different class's chip.
-
-Handy extras:
-
-- Light and dark themes (toggle button, or the **D** key)
-- Fullscreen for projection (**F** key) — hides everything but the timer card, which expands to fill nearly the whole screen, with an optional "dim the screen in fullscreen" setting
-- "Keep screen on" option (screen wake-lock) so the display doesn't sleep mid-lesson
-- End-of-activity chime toggle
-- Keyboard shortcuts: Space / → / N = Next Activity, ← = Back (presenter remotes work: PageDown / PageUp), 1-9 = add that many minutes to the current activity, Shift+1-9 = subtract instead
-- The browser tab title shows the live countdown, so the timer stays visible while you present other tabs
-- Export/Import JSON to move your setup between computers (settings are stored in the browser's localStorage)
-
-To connect Sync, create a **classic** GitHub personal access token with only the "gist" scope checked (github.com → Settings → Developer settings → Personal access tokens), then paste it into Setup → Sync on each computer. The token is stored only in that browser's localStorage and is sent only to api.github.com — treat it like a password, since anyone with it can read/write your Gists.
+- **Space / → / N / PageDown** — Next activity / Start Talk / Advance to Q&A / Next group
+- **← / PageUp** — Back / Undo (restores previous phase clock)
+- **K / Pause** — Pause / Resume the active timer
+- **Q** — Open / close Ad-Hoc Quick Timer
+- **P** — Toggle inline Quick Plan
+- **Click / tap any segment on the progress bar** — Jump directly to that activity, group, or Talk/Q&A phase
+- **1–9** / **Shift+1–9** — Add / subtract minutes on the active timer
+- **F** — Fullscreen
+- **D** — Toggle Dark / Light theme
+- **Esc** — Close panels or cancel an active auto-start countdown
 
 ## Development
 
-Plain HTML/CSS/JS — no build step. Open `index.html` in a browser, or serve the folder with any static server. Pushing to `main` deploys to GitHub Pages via the included workflow.
+Plain HTML/CSS/JS — no build step. Open `index.html` in a browser or serve the folder with any static server. Pushing to `main` deploys to GitHub Pages via `.github/workflows/deploy.yml` (which also stamps the cache-busting build version in `index.html` and `sw.js`).

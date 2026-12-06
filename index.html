@@ -3,29 +3,56 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Classroom timer with per-class schedules and activity countdowns.">
+  <meta name="description" content="Classroom, presentation, and senior conference timer built for tablets and projectors.">
   <meta name="theme-color" content="#0b1020">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Class Timer</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⏱️</text></svg>">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="apple-touch-icon" href="icon.svg">
   <link rel="stylesheet" href="styles.css?v=__BUILD__">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">⏱️ Class Timer</div>
+    <div class="brand">
+      <svg class="ico ico-brand" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9 2h6M12 2v3"/></svg>
+      <span>Class Timer</span>
+    </div>
+
+    <nav id="class-chips" class="chips" aria-label="Classes and conferences"></nav>
+
     <div class="topbar-actions">
-      <button id="btn-theme" class="icon-btn" title="Toggle light / dark (D)">☀️</button>
-      <button id="btn-sound" class="icon-btn" title="Toggle end-of-activity chime">🔔</button>
-      <button id="btn-fullscreen" class="icon-btn" title="Toggle fullscreen">⛶</button>
-      <button id="btn-history" class="icon-btn" title="View run history">🕓</button>
-      <button id="btn-settings" class="btn ghost">⚙ Setup</button>
+      <button id="btn-sync-top" class="btn small ghost sync-top-btn" title="Sync classes &amp; plans with GitHub Gist">
+        <span class="sync-top-dot"></span>
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+        <span id="sync-top-label">Sync</span>
+      </button>
+      <button id="btn-quick-timer" class="icon-btn" title="Quick ad-hoc timer (Q)" aria-label="Quick Timer">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2h14M5 22h14M7 2v4.5a5 5 0 0 0 2.5 4.33L12 12l2.5-1.17A5 5 0 0 0 17 6.5V2M7 22v-4.5a5 5 0 0 1 2.5-4.33L12 12l2.5 1.17a5 5 0 0 1 2.5 4.33V22"/></svg>
+      </button>
+      <button id="btn-popout" class="icon-btn" title="Open clean audience/projector display window" aria-label="Pop-out display">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+      </button>
+      <button id="btn-theme" class="icon-btn" title="Toggle light / dark (D)" aria-label="Toggle theme"></button>
+      <button id="btn-sound" class="icon-btn" title="Toggle warning &amp; end chimes" aria-label="Toggle sound"></button>
+      <button id="btn-fullscreen" class="icon-btn" title="Toggle fullscreen (F)" aria-label="Toggle fullscreen">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+      </button>
+      <button id="btn-history" class="icon-btn" title="View run history" aria-label="Run history">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>
+      </button>
+      <button id="btn-settings" class="btn small ghost">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Setup</span>
+      </button>
     </div>
   </header>
 
-  <nav id="class-chips" class="chips" aria-label="Classes"></nav>
-
   <main id="stage"></main>
 
-  <footer class="hint">Space / → / N&nbsp;=&nbsp;Next · ←&nbsp;=&nbsp;Back · 1-9&nbsp;/&nbsp;Shift+1-9&nbsp;=&nbsp;±minutes · F&nbsp;=&nbsp;Fullscreen · D&nbsp;=&nbsp;Dark / Light · Data is saved in this browser</footer>
+  <footer class="hint">Space / → / N&nbsp;=&nbsp;Next · ←&nbsp;=&nbsp;Back · K&nbsp;=&nbsp;Pause · P&nbsp;=&nbsp;Plan · Q&nbsp;=&nbsp;Quick Timer · 1-9&nbsp;/&nbsp;Shift+1-9&nbsp;=&nbsp;±min · F&nbsp;=&nbsp;Fullscreen · D&nbsp;=&nbsp;Theme · Tap bar to jump</footer>
 
   <div id="settings-overlay" class="overlay hidden">
     <div class="panel" role="dialog" aria-modal="true" aria-label="Setup">
@@ -35,30 +62,52 @@
       </div>
       <div class="panel-body" id="panel-body">
         <section>
-          <h3>Activity sets</h3>
-          <p class="muted">A reusable list of activities. Several classes can share one set.</p>
-          <div id="sets-list"></div>
-          <button id="btn-add-set" class="btn small">+ New activity set</button>
-        </section>
-        <section>
           <h3>Classes</h3>
-          <p class="muted">Each class has a start time, a duration (leave blank to use the sum of its activities), and an activity set.</p>
+          <p class="muted">Schedule your recurring classes. Edit each class's daily plan directly on the main screen with <strong>Plan</strong> — no separate activity set required.</p>
           <div class="classes-header">
-            <span>Name</span><span>Start</span><span>Duration</span><span>Activity set</span><span></span>
+            <span>Name</span><span>Start</span><span>Duration</span><span>Plan mode</span><span></span>
           </div>
           <div id="classes-list"></div>
           <button id="btn-add-class" class="btn small">+ New class</button>
         </section>
+
+        <section>
+          <h3>Senior Conferences</h3>
+          <p class="muted">Standalone presentation sessions (defaults to 20 min talk + 5 min Q&amp;A) with advisor intro notes and hands-free auto-start.</p>
+          <div id="conferences-list"></div>
+          <button id="btn-add-conference" class="btn small">+ New conference</button>
+        </section>
+
+        <section>
+          <h3>Saved Templates</h3>
+          <p class="muted">Optional reusable activity templates you can load into any class from Quick Plan.</p>
+          <div id="sets-list"></div>
+          <button id="btn-add-set" class="btn small">+ New template</button>
+        </section>
+
         <section>
           <h3>Display</h3>
+          <div class="display-group">
+            <div class="display-group-head">
+              <span class="display-group-label">Progress bar style</span>
+              <span id="bar-style-today" class="display-today-pill"></span>
+            </div>
+            <div id="bar-style-picker" class="style-picker" role="radiogroup" aria-label="Progress bar style"></div>
+          </div>
+          <label class="check"><input type="checkbox" id="opt-phase-aura"> Adaptive ambient glow behind the stage (shifts with Q&amp;A, warning, and overdue)</label>
+          <label class="check"><input type="checkbox" id="opt-color-arc"> Color-coded tonal segments across the progress bar</label>
           <label class="check"><input type="checkbox" id="opt-keep-awake"> Keep screen on while the app is open</label>
           <label class="check"><input type="checkbox" id="opt-dim-fs"> Dim the screen in fullscreen</label>
+          <label class="check"><input type="checkbox" id="opt-warn-chime"> Play a soft warning tone before Talk / Q&amp;A ends</label>
+          <label class="check"><input type="checkbox" id="opt-visual-flash"> Flash screen border on warning &amp; time-up signals (ideal when muted)</label>
         </section>
-        <section>
-          <h3>Sync across computers</h3>
-          <p class="muted">Keep classes, activity sets, and run history the same everywhere, using a private Gist on your GitHub account as the shared copy. Paste the same token on another computer to connect it to this same data.</p>
+
+        <section id="section-sync">
+          <h3>Sync across home, laptop &amp; tablet</h3>
+          <p class="muted">Plan classes, presentations, and conferences at home, then pick them up automatically on your laptop or tablet via your GitHub Gist. Paste your token for two-way sync, or paste just a Gist URL for read-only pickup on a classroom computer.</p>
           <div id="sync-panel"></div>
         </section>
+
         <section>
           <h3>Data</h3>
           <div class="data-row">
@@ -66,7 +115,7 @@
             <label class="btn small file-btn">Import JSON<input id="import-file" type="file" accept="application/json,.json" hidden></label>
             <button id="btn-reset-data" class="btn small danger">Reset all data</button>
           </div>
-          <p class="muted">Settings live in this browser only — use Export/Import to move them to another computer.</p>
+          <p class="muted">Settings live in this browser (plus your GitHub Gist when Sync is connected).</p>
         </section>
       </div>
     </div>
@@ -81,6 +130,18 @@
       <div class="panel-body" id="history-body"></div>
     </div>
   </div>
+
+  <div id="quick-timer-overlay" class="overlay hidden">
+    <div class="panel qt-panel" role="dialog" aria-modal="true" aria-label="Quick Timer">
+      <div class="panel-head">
+        <h2>Quick Timer</h2>
+        <button id="btn-close-qt" class="icon-btn" title="Close (keeps running in background)">✕</button>
+      </div>
+      <div class="panel-body" id="qt-body"></div>
+    </div>
+  </div>
+
+  <div id="sync-toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js?v=__BUILD__"></script>
 </body>

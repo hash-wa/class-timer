@@ -1,6 +1,15 @@
 'use strict';
 
-/* ================= Storage ================= */
+/* ================= Display-window mode detection ================= */
+
+const IS_DISPLAY = new URLSearchParams(location.search).get('display') === '1';
+const DISPLAY_CHANNEL_NAME = 'class-timer-display-v2';
+let displayChannel = null;
+try {
+  if ('BroadcastChannel' in window) displayChannel = new BroadcastChannel(DISPLAY_CHANNEL_NAME);
+} catch { /* BroadcastChannel unavailable */ }
+
+/* ================= Storage & Defaults ================= */
 
 const CONFIG_KEY = 'classTimer.config.v1';
 const RUNTIME_KEY = 'classTimer.runtime.v1';
@@ -8,11 +17,98 @@ const PREFS_KEY = 'classTimer.prefs.v1';
 const HISTORY_KEY = 'classTimer.history.v1';
 const SYNC_KEY = 'classTimer.sync.v1';
 
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
 function todayKey() {
   const d = new Date();
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function isoDateKey(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseISODate(iso) {
+  const [y, m, d] = String(iso || '').split('-').map(Number);
+  return new Date(y || 2026, (m || 1) - 1, d || 1, 12, 0, 0, 0);
+}
+
+function fmtShortISODate(iso) {
+  if (iso === isoDateKey()) return 'Today';
+  return parseISODate(iso).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function clonePlanObj(plan) {
+  const defP = defaultPresentationsPlan(4);
+  const p = Object.assign(defP, plan && plan.presentations ? plan.presentations : {});
+  return {
+    mode: plan && plan.mode === 'presentations' ? 'presentations' : 'regular',
+    activities: (plan && Array.isArray(plan.activities) ? plan.activities : defaultClassPlan().activities)
+      .map((a) => ({ id: uid(), name: a.name, min: Math.max(1, Math.round(Number(a.min) || 1)), fill: !!a.fill })),
+    presentations: {
+      ...p,
+      groups: (Array.isArray(p.groups) && p.groups.length ? p.groups : defP.groups)
+        .map((g, idx) => ({ id: uid(), name: g.name || `Group ${idx + 1}`, title: g.title || '', notes: g.notes || '' })),
+    },
+  };
+}
+
+function normalizePlanObj(plan) {
+  if (!plan || typeof plan !== 'object') return defaultClassPlan();
+  if (plan.mode !== 'presentations') plan.mode = 'regular';
+  if (!Array.isArray(plan.activities) || !plan.activities.length) plan.activities = defaultClassPlan().activities;
+  plan.activities.forEach((a) => {
+    if (!a.id) a.id = uid();
+    a.min = Math.max(1, Math.round(Number(a.min) || 1));
+    a.fill = !!a.fill;
+  });
+  const defP = defaultPresentationsPlan(4);
+  plan.presentations = Object.assign(defP, plan.presentations || {});
+  if (!Array.isArray(plan.presentations.groups) || !plan.presentations.groups.length) {
+    plan.presentations.groups = defP.groups;
+  }
+  plan.presentations.groups.forEach((g, idx) => {
+    if (!g.id) g.id = uid();
+    if (!g.name) g.name = `Group ${idx + 1}`;
+    if (typeof g.title !== 'string') g.title = '';
+    if (typeof g.notes !== 'string') g.notes = '';
+  });
+  return plan;
+}
+
+// Returns the plan that should run for `cls` on `dateKey` (defaults to today):
+// uses any date-pinned plan first, falling back seamlessly to `cls.plan`.
+function activePlanFor(cls, dateKey = isoDateKey()) {
+  if (!cls) return defaultClassPlan();
+  if (cls.datedPlans && cls.datedPlans[dateKey]) return cls.datedPlans[dateKey];
+  return cls.plan;
+}
+
+function getEditablePlan(cls, { mutate = false } = {}) {
+  if (!cls) return defaultClassPlan();
+  if (!plannerDateKey || plannerDateKey === 'default') return cls.plan;
+  if (!cls.datedPlans || typeof cls.datedPlans !== 'object') cls.datedPlans = {};
+  if (cls.datedPlans[plannerDateKey]) return cls.datedPlans[plannerDateKey];
+  if (!mutate) return cls.plan;
+  cls.datedPlans[plannerDateKey] = clonePlanObj(cls.plan);
+  return cls.datedPlans[plannerDateKey];
+}
+
+function upcomingMeetingDates(cls, count = 4) {
+  const out = [];
+  const base = new Date();
+  base.setHours(12, 0, 0, 0);
+  for (let offset = 0; offset < 28 && out.length < count; offset++) {
+    const d = new Date(base);
+    d.setDate(base.getDate() + offset);
+    if (classMeetsOn(cls, d)) out.push(isoDateKey(d));
+  }
+  return out;
 }
 
 function loadJSON(key) {
@@ -28,46 +124,221 @@ function saveJSON(key, val) {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch { /* storage full/blocked */ }
 }
 
+function defaultPresentationsPlan(groupCount = 4) {
+  const groups = [];
+  for (let i = 1; i <= groupCount; i++) {
+    groups.push({ id: uid(), name: `Group ${i}`, title: '', notes: '' });
+  }
+  return {
+    announceMin: 3,
+    announceName: 'Announcements',
+    talkMin: 10,
+    qaMin: 3,
+    talkWarnMin: 2,
+    qaWarnSec: 60,
+    rollUnusedToQa: false,
+    handoffPause: true,
+    showBuffer: true,
+    groups,
+  };
+}
+
+function defaultConference(name = 'Senior Conference') {
+  return {
+    id: uid(),
+    name,
+    start: '',
+    talkMin: 20,
+    qaMin: 5,
+    talkWarnMin: 5,
+    qaWarnSec: 60,
+    rollUnusedToQa: false,
+    handoffPause: true,
+    introTimedSec: 90,
+    voiceCues: 'welcome, floor is yours, take it away',
+    speakers: [
+      { id: uid(), name: 'Presenter 1', title: '', notes: '' },
+    ],
+  };
+}
+
+function defaultClassPlan() {
+  return {
+    mode: 'regular',
+    activities: [
+      { id: uid(), name: 'Logistics', min: 5, fill: false },
+      { id: uid(), name: 'Kahoot', min: 10, fill: false },
+      { id: uid(), name: 'In-class Activity', min: 1, fill: true },
+    ],
+    presentations: defaultPresentationsPlan(4),
+  };
+}
+
 function defaultConfig() {
   const setId = uid();
   return {
     activitySets: [{
       id: setId,
-      name: 'Standard Lesson',
+      name: 'Standard Class',
       activities: [
-        { id: uid(), name: 'Warm-up', min: 10 },
-        { id: uid(), name: 'Lecture', min: 25 },
-        { id: uid(), name: 'Group Activity', min: 15 },
-        { id: uid(), name: 'Wrap-up', min: 10 },
+        { id: uid(), name: 'Logistics', min: 5, fill: false },
+        { id: uid(), name: 'Kahoot', min: 10, fill: false },
+        { id: uid(), name: 'In-class Activity', min: 1, fill: true },
       ],
     }],
     classes: [
-      { id: uid(), name: 'Class A', start: '09:40', durationMin: 60, setId },
-      { id: uid(), name: 'Class B', start: '10:50', durationMin: 60, setId },
-      { id: uid(), name: 'Class C', start: '12:00', durationMin: 60, setId },
+      { id: uid(), name: 'Class A', start: '09:40', durationMin: 60, setId, plan: defaultClassPlan() },
+      { id: uid(), name: 'Class B', start: '10:50', durationMin: 60, setId, plan: defaultClassPlan() },
+      { id: uid(), name: 'Class C', start: '12:00', durationMin: 60, setId, plan: defaultClassPlan() },
     ],
+    conferences: [defaultConference('Senior Conference')],
   };
 }
 
-let config = loadJSON(CONFIG_KEY) || defaultConfig();
+// Upgrades v1 configs (e.g. pulled from an existing GitHub Gist or JSON import)
+// without breaking any existing fields or losing activitySets.
+function migrateConfig(raw) {
+  const cfg = raw && typeof raw === 'object' ? raw : defaultConfig();
+  if (!Array.isArray(cfg.activitySets)) cfg.activitySets = [];
+  if (!Array.isArray(cfg.classes)) cfg.classes = [];
+  if (!Array.isArray(cfg.conferences)) cfg.conferences = [defaultConference('Senior Conference')];
+
+  cfg.activitySets.forEach((s) => {
+    if (!s.id) s.id = uid();
+    if (!Array.isArray(s.activities)) s.activities = [];
+    s.activities.forEach((a) => {
+      if (!a.id) a.id = uid();
+      a.min = Math.max(1, Math.round(Number(a.min) || 1));
+      a.fill = !!a.fill;
+    });
+  });
+
+  cfg.classes.forEach((c) => {
+    if (!c.id) c.id = uid();
+    if (!c.plan || typeof c.plan !== 'object') {
+      const linked = cfg.activitySets.find((s) => s.id === c.setId);
+      const acts = linked
+        ? linked.activities.map((a) => ({ id: uid(), name: a.name, min: Math.max(1, Math.round(Number(a.min) || 1)), fill: !!a.fill }))
+        : defaultClassPlan().activities;
+
+      // Smart Fill detection for v1 configs: previously users entered min: 1 on
+      // the final activity (e.g. "ICA", "proj", "Sla") to let it absorb the rest
+      // of the class duration. Promote that cleanly to an explicit fill flag.
+      if (acts.length > 0 && !acts.some((a) => a.fill) && c.durationMin > 0) {
+        const sum = acts.reduce((acc, a) => acc + a.min, 0);
+        const last = acts[acts.length - 1];
+        if (sum < c.durationMin && last.min === 1) {
+          last.fill = true;
+        }
+      }
+
+      c.plan = {
+        mode: 'regular',
+        activities: acts,
+        presentations: defaultPresentationsPlan(4),
+      };
+    } else {
+      c.plan = normalizePlanObj(c.plan);
+    }
+
+    // Normalize & prune date-specific plans older than 14 days
+    if (!c.datedPlans || typeof c.datedPlans !== 'object') {
+      c.datedPlans = {};
+    } else {
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() - 14);
+      const cutoffKey = isoDateKey(cutoff);
+      for (const dk of Object.keys(c.datedPlans)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || dk < cutoffKey) {
+          delete c.datedPlans[dk];
+        } else {
+          c.datedPlans[dk] = normalizePlanObj(c.datedPlans[dk]);
+        }
+      }
+    }
+  });
+
+  cfg.conferences.forEach((conf) => {
+    const def = defaultConference(conf.name || 'Senior Conference');
+    Object.assign(conf, {
+      id: conf.id || def.id,
+      name: conf.name || def.name,
+      start: typeof conf.start === 'string' ? conf.start : '',
+      talkMin: Math.max(1, Math.round(Number(conf.talkMin) || 20)),
+      qaMin: Math.max(0, Math.round(Number(conf.qaMin ?? 5))),
+      talkWarnMin: Math.max(0, Math.round(Number(conf.talkWarnMin ?? 5))),
+      qaWarnSec: Math.max(0, Math.round(Number(conf.qaWarnSec ?? 60))),
+      rollUnusedToQa: !!conf.rollUnusedToQa,
+      handoffPause: conf.handoffPause !== false,
+      introTimedSec: Math.max(15, Math.round(Number(conf.introTimedSec) || 90)),
+      voiceCues: typeof conf.voiceCues === 'string' ? conf.voiceCues : def.voiceCues,
+      speakers: Array.isArray(conf.speakers) && conf.speakers.length ? conf.speakers : def.speakers,
+    });
+    conf.speakers.forEach((sp, idx) => {
+      if (!sp.id) sp.id = uid();
+      if (!sp.name) sp.name = `Presenter ${idx + 1}`;
+      if (typeof sp.title !== 'string') sp.title = '';
+      if (typeof sp.notes !== 'string') sp.notes = '';
+    });
+  });
+
+  return cfg;
+}
+
+let config = migrateConfig(loadJSON(CONFIG_KEY));
 let prefs = Object.assign(
-  { sound: true, theme: 'dark', keepAwake: true, dimFs: false },
+  {
+    sound: true,
+    warnChime: true,
+    visualFlash: true,
+    barStyle: 'auto',
+    barStyleSeed: 0,
+    phaseAura: true,
+    colorArc: true,
+    theme: 'dark',
+    keepAwake: true,
+    dimFs: false,
+  },
   loadJSON(PREFS_KEY),
 );
 
-// Per-class progress for today: { date, selected, byClass: { [classId]: { index, startedAt, done } } }
-// index === -1 means the class hasn't started yet.
 let runtime = loadJSON(RUNTIME_KEY);
 if (!runtime || runtime.date !== todayKey()) {
   runtime = { date: todayKey(), selected: null, byClass: {} };
 }
 
-// One record per completed class run, kept indefinitely (not just today's).
 let historyLog = loadJSON(HISTORY_KEY) || [];
-
-// Sync credentials/state -- only ever written to this browser's storage.
 let sync = Object.assign({ token: '', gistId: '', lastSyncAt: null }, loadJSON(SYNC_KEY));
-let syncStatus = { state: 'idle', message: '' }; // transient, not persisted
+let syncStatus = { state: 'idle', message: '' };
+
+// Transient UI state (not persisted)
+let plannerOpen = false;
+let plannerDateKey = 'default'; // 'default' | 'YYYY-MM-DD'
+let plannerGroupsExpanded = false;
+let pasteBoxOpen = false;
+let inlineIntroEdit = false;
+let historyFilter = 'all';
+let historyClassFilter = 'all';
+let selectedApplyTargets = new Set();
+
+// Independent ad-hoc Quick Timer state (does not affect running class timers)
+let qt = {
+  open: false,
+  label: 'Break',
+  totalMs: 5 * 60000,
+  startedAt: null,
+  remainingMs: 5 * 60000,
+  running: false,
+  warned: false,
+  beeped: false,
+};
+
+// Voice cue state (transient)
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+let voiceRec = null;
+let voiceActive = false;
+let voiceLastHeard = '';
+let voiceError = '';
 
 const saveConfig = () => saveJSON(CONFIG_KEY, config);
 const saveRuntime = () => saveJSON(RUNTIME_KEY, runtime);
@@ -75,37 +346,52 @@ const savePrefs = () => saveJSON(PREFS_KEY, prefs);
 const saveHistory = () => saveJSON(HISTORY_KEY, historyLog);
 const saveSync = () => saveJSON(SYNC_KEY, sync);
 
-// Config edits are what gets synced (runtime/prefs stay per-device) --
-// stamped with when they happened so two computers pulling from the same
-// Gist can tell whose edit is newer.
 function markConfigChanged() {
   config.updatedAt = Date.now();
   saveConfig();
   scheduleSyncPush();
 }
 
-/* ================= Model helpers ================= */
+/* ================= Monochrome SVG Icons ================= */
+
+const ICO = {
+  sun: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>',
+  moon: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+  bell: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+  bellOff: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.73 21a2 2 0 0 1-3.46 0M18.63 13A17.89 17.89 0 0 1 18 8M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14M18 8a6 6 0 0 0-9.33-5M2 2l20 20"/></svg>',
+  gradCap: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>',
+  edit: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  rotateCcw: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+  forward: '<svg class="ico ico-cta" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9.5 18 15.5 12 9.5 6"/></svg>',
+  playSm: '<svg class="ico ico-rail" viewBox="0 0 24 24" aria-hidden="true"><polygon points="7 4 19 12 7 20 7 4" fill="currentColor" stroke="none"/></svg>',
+  check: '<svg class="ico ico-cta" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+  pause: '<svg class="ico ico-rail" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></svg>',
+  back: '<svg class="ico ico-rail" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>',
+  fsEnter: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>',
+  fsExit: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>',
+};
+
+/* ================= DOM & Escaping Helpers ================= */
 
 const $ = (sel) => document.querySelector(sel);
 
-const esc = (s) => String(s).replace(/[&<>"']/g,
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function setFor(cls) {
-  return config.activitySets.find((s) => s.id === cls.setId)
-    || { id: '', name: '(no set)', activities: [] };
+/* ================= Unified Session Model ================= */
+
+function sortedClasses() {
+  return [...config.classes].sort((a, b) => a.start.localeCompare(b.start));
 }
 
-function startDate(cls) {
-  const [h, m] = cls.start.split(':').map(Number);
-  const d = new Date();
-  d.setHours(h, m, 0, 0);
-  return d;
+function findSession(id) {
+  const cls = config.classes.find((c) => c.id === id);
+  if (cls) return { kind: 'class', data: cls, id: cls.id };
+  const conf = config.conferences.find((c) => c.id === id);
+  if (conf) return { kind: 'conference', data: conf, id: conf.id };
+  return null;
 }
 
-// Days of the week (0=Sunday..6=Saturday) this class meets on. Undefined or
-// empty means "every day" -- both the default for a brand-new class and the
-// fallback for configs saved before this field existed.
 function classDays(cls) {
   return (cls.days && cls.days.length) ? cls.days : [0, 1, 2, 3, 4, 5, 6];
 }
@@ -114,52 +400,140 @@ function classMeetsOn(cls, date) {
   return classDays(cls).includes(date.getDay());
 }
 
-function classDurationMin(cls) {
-  if (cls.durationMin && cls.durationMin > 0) return cls.durationMin;
-  return setFor(cls).activities.reduce((sum, a) => sum + (a.min || 0), 0);
+function startDateFromHHMM(hhmm, baseDate = new Date()) {
+  const [h, m] = (hhmm || '09:00').split(':').map(Number);
+  const d = new Date(baseDate);
+  d.setHours(h || 0, m || 0, 0, 0);
+  return d;
 }
 
-function classEndMs(cls) {
-  return +startDate(cls) + classDurationMin(cls) * 60000;
+function startDate(cls) {
+  return startDateFromHHMM(cls.start);
 }
 
-// classEndMs() is pinned to the *scheduled* start. Once a class has actually
-// begun, "how much time is left overall" needs to be measured from when it
-// really started — otherwise starting even moderately late (manually, before
-// or after the scheduled time) silently eats into the last activity's own
-// budget, on top of whatever it absorbs from drift during the class itself.
-function actualClassEndMs(cls, rt) {
-  const actualStart = rt.starts && rt.starts[0] != null ? rt.starts[0] : +startDate(cls);
-  return actualStart + classDurationMin(cls) * 60000;
-}
-
-// This class's scheduled start time on the same calendar day as `day`,
-// regardless of whether `day` is actually one of its scheduled days.
 function startOnDate(cls, day) {
-  const [h, m] = cls.start.split(':').map(Number);
-  const d = new Date(day);
-  d.setHours(h, m, 0, 0);
-  return +d;
+  return +startDateFromHHMM(cls.start, day);
 }
 
-// The next scheduled start whose window hasn't already fully ended, at or
-// after `afterMs` -- today (if not yet over), or the next day this class
-// meets, however many days away that is. Replaces the old "just add a day"
-// missed-class handling now that a class might only meet certain days.
-function nextScheduledStart(cls, afterMs) {
+function sessionHasSchedule(session) {
+  if (session.kind === 'class') return true;
+  return Boolean(session.data.start && /^\d{1,2}:\d{2}$/.test(session.data.start));
+}
+
+function sessionSlots(session) {
+  if (!session) return [];
+  if (session.kind === 'conference') {
+    const conf = session.data;
+    return conf.speakers.map((sp) => ({
+      kind: 'presentation',
+      id: sp.id,
+      name: sp.name,
+      title: sp.title || '',
+      notes: sp.notes || '',
+      talkMin: conf.talkMin,
+      qaMin: conf.qaMin,
+      talkWarnMin: conf.talkWarnMin,
+      qaWarnSec: conf.qaWarnSec,
+      rollUnusedToQa: !!conf.rollUnusedToQa,
+      handoffPause: conf.handoffPause !== false,
+      isConference: true,
+    }));
+  }
+
+  const cls = session.data;
+  const plan = activePlanFor(cls);
+  if (plan.mode === 'presentations') {
+    const p = plan.presentations;
+    const slots = [];
+    if (p.announceMin > 0) {
+      slots.push({
+        kind: 'activity',
+        id: 'ann',
+        name: p.announceName || 'Announcements',
+        min: p.announceMin,
+        fill: false,
+      });
+    }
+    p.groups.forEach((g) => {
+      slots.push({
+        kind: 'presentation',
+        id: g.id,
+        name: g.name,
+        title: g.title || '',
+        notes: g.notes || '',
+        talkMin: p.talkMin,
+        qaMin: p.qaMin,
+        talkWarnMin: p.talkWarnMin,
+        qaWarnSec: p.qaWarnSec,
+        rollUnusedToQa: !!p.rollUnusedToQa,
+        handoffPause: p.handoffPause !== false,
+        isConference: false,
+      });
+    });
+    return slots;
+  }
+
+  return plan.activities.map((a) => ({
+    kind: 'activity',
+    id: a.id,
+    name: a.name,
+    min: a.min,
+    fill: !!a.fill,
+  }));
+}
+
+function sessionDurationMin(session) {
+  if (!session) return 0;
+  if (session.kind === 'conference') {
+    const c = session.data;
+    return c.speakers.length * (c.talkMin + c.qaMin);
+  }
+  const cls = session.data;
+  if (cls.durationMin && cls.durationMin > 0) return cls.durationMin;
+  const plan = activePlanFor(cls);
+  if (plan.mode === 'presentations') {
+    const p = plan.presentations;
+    return (p.announceMin || 0) + p.groups.length * (p.talkMin + p.qaMin);
+  }
+  return plan.activities.reduce((sum, a) => sum + (a.min || 0), 0);
+}
+
+function sessionEndMs(session) {
+  if (!sessionHasSchedule(session)) return Date.now() + sessionDurationMin(session) * 60000;
+  return +startDateFromHHMM(session.data.start) + sessionDurationMin(session) * 60000;
+}
+
+function actualSessionStartMs(session, rt) {
+  if (rt.sessionStartedAt != null) return rt.sessionStartedAt;
+  if (rt.starts && rt.starts[0] != null) return rt.starts[0];
+  if (rt.talkStarts && rt.talkStarts[0] != null) return rt.talkStarts[0];
+  return sessionHasSchedule(session) ? +startDateFromHHMM(session.data.start) : Date.now();
+}
+
+function actualSessionEndMs(session, rt) {
+  return actualSessionStartMs(session, rt) + sessionDurationMin(session) * 60000;
+}
+
+function nextScheduledStart(session, afterMs) {
+  if (session.kind === 'conference') {
+    if (!sessionHasSchedule(session)) return afterMs;
+    const todayStart = startOnDate(session.data, new Date(afterMs));
+    if (todayStart + sessionDurationMin(session) * 60000 > afterMs) return todayStart;
+    const tomorrow = new Date(afterMs);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    return startOnDate(session.data, tomorrow);
+  }
+  const cls = session.data;
   for (let offset = 0; offset < 8; offset++) {
     const day = new Date(afterMs);
     day.setDate(day.getDate() + offset);
     if (!classMeetsOn(cls, day)) continue;
     const startMs = startOnDate(cls, day);
-    if (startMs + classDurationMin(cls) * 60000 > afterMs) return startMs;
+    if (startMs + sessionDurationMin(session) * 60000 > afterMs) return startMs;
   }
-  return startOnDate(cls, new Date(afterMs)); // unreachable: classDays() is never empty
+  return startOnDate(cls, new Date(afterMs));
 }
 
-const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-
-// "", "tomorrow ", or a day name, for phrasing "Starts ___ in".
 function relativeDayLabel(targetMs, nowMs) {
   const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return +d; };
   const diffDays = Math.round((startOfDay(targetMs) - startOfDay(nowMs)) / 86400000);
@@ -168,14 +542,34 @@ function relativeDayLabel(targetMs, nowMs) {
   return `${DAY_NAMES[new Date(targetMs).getDay()]} `;
 }
 
-// Fits a run of planned durations (ms) into a total budget (ms). If the plan
-// fits or comes up short, the surplus goes to the last item. If the plan
-// overshoots the budget, the deficit is cut from the *last* item first, then
-// the one before it, and so on — an activity only gives up time once every
-// activity after it has already given up all of its own.
-function cascadeDurations(plannedMs, budgetMs) {
+// Fits planned durations (ms) into a total budget (ms), honoring an explicit
+// fill ("Rest") index if present; otherwise surplus goes to the last item and
+// deficit cascades backwards from the end.
+function cascadeDurations(plannedMs, budgetMs, fillIdx = -1) {
   const durs = plannedMs.slice();
   if (!durs.length) return durs;
+
+  if (fillIdx >= 0 && fillIdx < durs.length) {
+    let fixedSum = 0;
+    for (let i = 0; i < durs.length; i++) {
+      if (i !== fillIdx) fixedSum += durs[i];
+    }
+    const rem = budgetMs - fixedSum;
+    if (rem >= 0) {
+      durs[fillIdx] = rem;
+      return durs;
+    }
+    durs[fillIdx] = 0;
+    let deficit = -rem;
+    for (let k = durs.length - 1; k >= 0 && deficit > 0; k--) {
+      if (k === fillIdx) continue;
+      const cut = Math.min(durs[k], deficit);
+      durs[k] -= cut;
+      deficit -= cut;
+    }
+    return durs;
+  }
+
   const diff = budgetMs - durs.reduce((sum, d) => sum + d, 0);
   if (diff >= 0) {
     durs[durs.length - 1] += diff;
@@ -190,45 +584,139 @@ function cascadeDurations(plannedMs, budgetMs) {
   return durs;
 }
 
-function activityDurMs(cls, rt) {
-  const acts = setFor(cls).activities;
-  const a = acts[rt.index];
-  if (!a) return 0;
-  const adjust = (rt.adjusts && rt.adjusts[rt.index]) || 0;
-  const tail = acts.slice(rt.index).map((x) => (x.min || 0) * 60000);
-  const budget = actualClassEndMs(cls, rt) - rt.startedAt;
-  const base = cascadeDurations(tail, budget)[0] || 0;
-  // +time can grow this activity by eating later ones, but never past the
-  // class's own end -- there is nothing further downstream left to give up.
-  return Math.max(0, Math.min(base + adjust, budget));
+function regularPlannedDurationsMs(cls, planOverride = null) {
+  const acts = (planOverride || activePlanFor(cls)).activities;
+  const fillIdx = acts.findIndex((a) => a.fill);
+  const raw = acts.map((a) => (a.fill ? 0 : (a.min || 0) * 60000));
+  const budget = sessionDurationMin({ kind: 'class', data: cls }) * 60000;
+  return cascadeDurations(raw, budget, fillIdx);
 }
 
-// Planned duration of slot i, ignoring runtime drift (any shortfall between
-// the class duration and the activities' own minutes cascades in from the
-// end, same as a live overrun does).
-function actPlannedMs(cls, i) {
-  const acts = setFor(cls).activities;
-  const durs = cascadeDurations(acts.map((a) => (a.min || 0) * 60000), classDurationMin(cls) * 60000);
-  return durs[i] || 0;
+function slotPlannedMs(session, i) {
+  const slots = sessionSlots(session);
+  const s = slots[i];
+  if (!s) return 0;
+  if (s.kind === 'presentation') return (s.talkMin + s.qaMin) * 60000;
+  if (session.kind === 'class' && activePlanFor(session.data).mode === 'regular') {
+    return regularPlannedDurationsMs(session.data)[i] || 0;
+  }
+  return (s.min || 0) * 60000;
 }
 
-// Projected clock window per activity plus overall drift (positive = behind
-// plan). Past activities use their recorded actual starts; future ones are
-// pushed out live while the current activity runs over.
-function projectSchedule(cls, rt, now) {
-  const acts = setFor(cls).activities;
-  const n = acts.length;
+function rtFor(sessionId) {
+  if (!runtime.byClass[sessionId]) {
+    runtime.byClass[sessionId] = {
+      index: -1,
+      phase: 'run',
+      startedAt: null,
+      sessionStartedAt: null,
+      pausedAt: null,
+      done: false,
+      finishedAt: null,
+      starts: {},
+      talkStarts: {},
+      talkEnds: {},
+      qaStarts: {},
+      qaEnds: {},
+      ends: {},
+      skipped: {},
+      adjusts: {},
+      introStartedAt: null,
+      introDurMs: 0,
+      graceEndAt: null,
+      graceReason: '',
+    };
+  }
+  const rt = runtime.byClass[sessionId];
+  if (!rt.starts) rt.starts = {};
+  if (!rt.talkStarts) rt.talkStarts = {};
+  if (!rt.talkEnds) rt.talkEnds = {};
+  if (!rt.qaStarts) rt.qaStarts = {};
+  if (!rt.qaEnds) rt.qaEnds = {};
+  if (!rt.ends) rt.ends = {};
+  if (!rt.skipped) rt.skipped = {};
+  if (!rt.adjusts) rt.adjusts = {};
+  if (!rt.phase) rt.phase = 'run';
+  return rt;
+}
+
+function adjKey(i, phase) {
+  return `${i}:${phase}`;
+}
+
+function getAdjustMs(rt, i, phase) {
+  if (rt.adjusts[adjKey(i, phase)] != null) return rt.adjusts[adjKey(i, phase)];
+  // Backwards compatibility with legacy numeric key for regular activities
+  if (phase === 'run' && rt.adjusts[i] != null) return rt.adjusts[i];
+  return 0;
+}
+
+function setAdjustMs(rt, i, phase, val) {
+  rt.adjusts[adjKey(i, phase)] = val;
+  if (phase === 'run') delete rt.adjusts[i];
+}
+
+// Compute duration (ms) for the active phase of the current slot
+function currentPhaseDurMs(session, rt, now = Date.now()) {
+  const slots = sessionSlots(session);
+  const slot = slots[rt.index];
+  if (!slot) return 0;
+
+  if (slot.kind === 'activity') {
+    const adjust = getAdjustMs(rt, rt.index, 'run');
+    if (session.kind === 'class' && activePlanFor(session.data).mode === 'regular') {
+      const tailSlots = slots.slice(rt.index);
+      const fillIdx = tailSlots.findIndex((x) => x.fill);
+      const tailMs = tailSlots.map((x) => (x.fill ? 0 : (x.min || 0) * 60000));
+      const budget = actualSessionEndMs(session, rt) - rt.startedAt;
+      const base = cascadeDurations(tailMs, budget, fillIdx)[0] || 0;
+      return Math.max(0, Math.min(base + adjust, budget));
+    }
+    return Math.max(0, (slot.min || 0) * 60000 + adjust);
+  }
+
+  // Presentation slot
+  if (rt.phase === 'talk') {
+    return Math.max(0, slot.talkMin * 60000 + getAdjustMs(rt, rt.index, 'talk'));
+  }
+  if (rt.phase === 'qa') {
+    const capMs = (slot.talkMin + slot.qaMin) * 60000;
+    const talkStart = rt.talkStarts[rt.index];
+    const talkEnd = rt.talkEnds[rt.index] ?? rt.startedAt ?? now;
+    const actualTalkMs = talkStart != null ? Math.max(0, talkEnd - talkStart) : slot.talkMin * 60000;
+    const remainingCap = Math.max(0, capMs - actualTalkMs);
+    const baseQaMs = slot.rollUnusedToQa
+      ? remainingCap
+      : Math.min(slot.qaMin * 60000, remainingCap);
+    return Math.max(0, baseQaMs + getAdjustMs(rt, rt.index, 'qa'));
+  }
+  return 0;
+}
+
+// Live Q&A budget during an active Talk phase
+function liveQaReserveMs(slot, elapsedTalkMs) {
+  const capMs = (slot.talkMin + slot.qaMin) * 60000;
+  const remCap = Math.max(0, capMs - elapsedTalkMs);
+  return slot.rollUnusedToQa ? remCap : Math.min(slot.qaMin * 60000, remCap);
+}
+
+// Schedule projection for regular classes (exact live cascading segment bar)
+function projectRegularSchedule(cls, rt, now) {
+  const session = { kind: 'class', data: cls };
+  const slots = sessionSlots(session);
+  const n = slots.length;
   const win = new Array(n);
   if (!n) return { win, drift: 0 };
 
-  const classEnd = actualClassEndMs(cls, rt);
+  const plannedDurs = regularPlannedDurationsMs(cls);
+  const classEnd = actualSessionEndMs(session, rt);
   const planned = new Array(n + 1);
   let p = +startDate(cls);
-  for (let i = 0; i < n; i++) { planned[i] = p; p += actPlannedMs(cls, i); }
+  for (let i = 0; i < n; i++) { planned[i] = p; p += plannedDurs[i]; }
   planned[n] = p;
 
   if (rt.index === -1) {
-    for (let i = 0; i < n; i++) win[i] = { s: planned[i], e: planned[i] + actPlannedMs(cls, i) };
+    for (let i = 0; i < n; i++) win[i] = { s: planned[i], e: planned[i] + plannedDurs[i] };
     return { win, drift: 0 };
   }
 
@@ -236,21 +724,19 @@ function projectSchedule(cls, rt, now) {
   for (let i = 0; i <= cur; i++) {
     const s = rt.starts[i] ?? planned[i];
     let e;
-    if (i < cur) e = rt.starts[i + 1] ?? s + actPlannedMs(cls, i);
-    else if (rt.done) e = rt.finishedAt ?? s + actPlannedMs(cls, i);
-    // Once overdue, the segment's own end keeps pace with real elapsed
-    // time instead of staying pinned at its allocation — otherwise it
-    // sits frozen at its original width while blinking, then jumps to
-    // the true elapsed width all at once the moment you click Next.
-    else e = rt.startedAt + Math.max(activityDurMs(cls, rt), now - rt.startedAt);
+    if (i < cur) e = rt.starts[i + 1] ?? s + plannedDurs[i];
+    else if (rt.done) e = rt.finishedAt ?? s + plannedDurs[i];
+    else e = rt.startedAt + Math.max(currentPhaseDurMs(session, rt, now), now - rt.startedAt);
     win[i] = { s, e };
   }
   if (rt.done) return { win, drift: 0 };
 
   let cursor = Math.max(win[cur].e, now);
   if (cur + 1 < n) {
-    const futureMin = acts.slice(cur + 1).map((a) => (a.min || 0) * 60000);
-    const durs = cascadeDurations(futureMin, classEnd - cursor);
+    const futureSlots = slots.slice(cur + 1);
+    const fillIdx = futureSlots.findIndex((x) => x.fill);
+    const futureMs = futureSlots.map((x) => (x.fill ? 0 : (x.min || 0) * 60000));
+    const durs = cascadeDurations(futureMs, classEnd - cursor, fillIdx);
     for (let k = 0; k < durs.length; k++) {
       const i = cur + 1 + k;
       const dur = Math.max(0, durs[k]);
@@ -264,102 +750,325 @@ function projectSchedule(cls, rt, now) {
   return { win, drift };
 }
 
-function sortedClasses() {
-  return [...config.classes].sort((a, b) => a.start.localeCompare(b.start));
-}
+// Live projection for Presentation Day classes (and conferences): computes each
+// slot's projected window plus live remaining class buffer (which grows when
+// groups finish early or are skipped, and ticks down during handoffs/overruns).
+function projectPresentationSchedule(session, rt, now) {
+  const slots = sessionSlots(session);
+  const n = slots.length;
+  const win = new Array(n);
+  const subs = new Array(n);
+  if (!n) return { win, subs, bufferMs: 0, classEnd: now };
 
-function rtFor(classId) {
-  if (!runtime.byClass[classId]) {
-    runtime.byClass[classId] = { index: -1, startedAt: null, done: false, starts: {}, adjusts: {} };
+  const hasClassWindow = session.kind === 'class';
+  const winStart = rt.index === -1
+    ? (hasClassWindow ? nextScheduledStart(session, now) : now)
+    : actualSessionStartMs(session, rt);
+  const classEnd = winStart + sessionDurationMin(session) * 60000;
+
+  let cursor = winStart;
+  if (rt.index === -1) {
+    for (let i = 0; i < n; i++) {
+      const slot = slots[i];
+      const d = slotPlannedMs(session, i);
+      win[i] = { s: cursor, e: cursor + d };
+      subs[i] = slot.kind === 'presentation'
+        ? { talkMs: slot.talkMin * 60000, qaMs: slot.qaMin * 60000 }
+        : null;
+      cursor += d;
+    }
+    return { win, subs, bufferMs: hasClassWindow ? Math.max(0, classEnd - cursor) : 0, classEnd };
   }
-  const rt = runtime.byClass[classId];
-  if (!rt.starts) rt.starts = {};   // runtimes saved by older versions
-  if (!rt.adjusts) rt.adjusts = {};
-  return rt;
+
+  for (let i = 0; i < n; i++) {
+    const slot = slots[i];
+    if (rt.skipped[i]) {
+      win[i] = { s: cursor, e: cursor };
+      subs[i] = slot.kind === 'presentation' ? { talkMs: 0, qaMs: 0 } : null;
+      continue;
+    }
+
+    if (rt.done || i < rt.index) {
+      if (slot.kind === 'activity') {
+        const s = rt.starts[i] ?? cursor;
+        const e = rt.ends[i] ?? rt.starts[i + 1] ?? rt.talkStarts[i + 1] ?? (rt.done ? (rt.finishedAt ?? s + slotPlannedMs(session, i)) : now);
+        win[i] = { s, e: Math.max(s, e) };
+        subs[i] = null;
+      } else {
+        const s = rt.talkStarts[i] ?? cursor;
+        const tEnd = rt.talkEnds[i] ?? (s + slot.talkMin * 60000);
+        const talkMs = Math.max(0, tEnd - s);
+        const qaS = rt.qaStarts[i];
+        const qaE = rt.qaEnds[i] ?? (rt.done ? rt.finishedAt : null);
+        const qaMs = (qaS != null && qaE != null) ? Math.max(0, qaE - qaS) : 0;
+        const e = qaE ?? tEnd;
+        win[i] = { s, e: Math.max(s, e) };
+        subs[i] = { talkMs, qaMs };
+      }
+      cursor = Math.max(cursor, win[i].e);
+    } else if (i === rt.index) {
+      if (slot.kind === 'activity') {
+        const s = rt.starts[i] ?? cursor;
+        const dur = currentPhaseDurMs(session, rt, now);
+        const e = s + Math.max(dur, now - s);
+        win[i] = { s, e };
+        subs[i] = null;
+        cursor = Math.max(e, now);
+      } else if (rt.phase === 'ready') {
+        const s = Math.max(cursor, now);
+        const e = s + slotPlannedMs(session, i);
+        win[i] = { s, e };
+        subs[i] = { talkMs: slot.talkMin * 60000, qaMs: slot.qaMin * 60000 };
+        cursor = e;
+      } else if (rt.phase === 'talk') {
+        const s = rt.talkStarts[i] ?? rt.startedAt ?? now;
+        const talkDur = currentPhaseDurMs(session, rt, now);
+        const talkElapsed = Math.max(0, now - s);
+        const projTalkDur = Math.max(talkDur, talkElapsed);
+        const projQaDur = liveQaReserveMs(slot, projTalkDur);
+        const e = s + projTalkDur + projQaDur;
+        win[i] = { s, e };
+        subs[i] = { talkMs: projTalkDur, qaMs: projQaDur };
+        cursor = Math.max(e, now);
+      } else {
+        const s = rt.talkStarts[i] ?? cursor;
+        const qaS = rt.qaStarts[i] ?? rt.startedAt ?? now;
+        const actualTalkMs = rt.talkStarts[i] != null
+          ? Math.max(0, (rt.talkEnds[i] ?? qaS) - rt.talkStarts[i])
+          : slot.talkMin * 60000;
+        const qaDur = currentPhaseDurMs(session, rt, now);
+        const projQaDur = Math.max(qaDur, Math.max(0, now - qaS));
+        const e = qaS + projQaDur;
+        win[i] = { s, e: Math.max(s, e) };
+        subs[i] = { talkMs: actualTalkMs, qaMs: projQaDur };
+        cursor = Math.max(e, now);
+      }
+    } else {
+      const d = slotPlannedMs(session, i);
+      win[i] = { s: cursor, e: cursor + d };
+      subs[i] = slot.kind === 'presentation'
+        ? { talkMs: slot.talkMin * 60000, qaMs: slot.qaMin * 60000 }
+        : null;
+      cursor += d;
+    }
+  }
+
+  const endRef = rt.done ? Math.max(cursor, rt.finishedAt ?? cursor) : cursor;
+  const bufferMs = hasClassWindow ? Math.max(0, classEnd - endRef) : 0;
+  return { win, subs, bufferMs, classEnd };
 }
 
-function pickDefaultClass() {
+function pickDefaultSessionId() {
   const now = Date.now();
   const today = new Date(now);
   const sorted = sortedClasses();
   const inProgress = sorted.find((c) => {
     if (!classMeetsOn(c, today)) return false;
     const s = +startDate(c);
-    return now >= s && now < s + classDurationMin(c) * 60000;
+    return now >= s && now < s + sessionDurationMin({ kind: 'class', data: c }) * 60000;
   });
   if (inProgress) return inProgress.id;
-  // Whichever class starts soonest, considering day-of-week -- may be later
-  // today, tomorrow, or further out for a class that only meets some days.
+
   let best = null;
   let bestStart = Infinity;
   for (const c of sorted) {
-    const next = nextScheduledStart(c, now);
+    const next = nextScheduledStart({ kind: 'class', data: c }, now);
     if (next < bestStart) { bestStart = next; best = c; }
   }
-  return best ? best.id : null;
+  if (best) return best.id;
+  if (config.conferences.length) return config.conferences[0].id;
+  return null;
 }
 
-function currentClass() {
-  if (!config.classes.length) return null;
-  if (!runtime.selected || !config.classes.some((c) => c.id === runtime.selected)) {
-    runtime.selected = pickDefaultClass();
+function currentSession() {
+  if (!config.classes.length && !config.conferences.length) return null;
+  let found = runtime.selected ? findSession(runtime.selected) : null;
+  if (!found) {
+    runtime.selected = pickDefaultSessionId();
     saveRuntime();
+    found = runtime.selected ? findSession(runtime.selected) : null;
   }
-  return config.classes.find((c) => c.id === runtime.selected) || null;
+  return found;
 }
 
-// Keep runtime consistent after config edits (deleted classes, shortened sets).
 function sanitizeRuntime() {
   for (const id of Object.keys(runtime.byClass)) {
-    const cls = config.classes.find((c) => c.id === id);
-    if (!cls) { delete runtime.byClass[id]; continue; }
+    const sess = findSession(id);
+    if (!sess) { delete runtime.byClass[id]; continue; }
     const rt = runtime.byClass[id];
-    const n = setFor(cls).activities.length;
-    if (rt.index >= n) {
-      if (n > 0) rt.index = n - 1;
-      else { rt.index = -1; rt.done = true; }
+    const slots = sessionSlots(sess);
+    if (rt.index >= slots.length) {
+      if (slots.length > 0) {
+        rt.index = slots.length - 1;
+        rt.phase = slots[rt.index].kind === 'presentation' ? 'ready' : 'run';
+      } else {
+        rt.index = -1;
+        rt.done = true;
+      }
+    } else if (rt.index >= 0) {
+      const slot = slots[rt.index];
+      if (slot.kind === 'activity' && rt.phase !== 'run') rt.phase = 'run';
+      if (slot.kind === 'presentation' && !['ready', 'talk', 'qa'].includes(rt.phase)) rt.phase = 'ready';
     }
   }
   saveRuntime();
 }
 
-// A finished run's record: planned vs. actual time per activity, built from
-// the same `starts` timestamps the live schedule projection uses.
-function buildHistoryEntry(cls, rt) {
-  const acts = setFor(cls).activities;
-  const n = acts.length;
-  const activities = acts.map((a, i) => {
-    const s = rt.starts[i];
-    const e = i < n - 1 ? rt.starts[i + 1] : rt.finishedAt;
+/* ================= History Recording & Smart Suggestions ================= */
+
+function buildHistoryEntry(session, rt) {
+  const slots = sessionSlots(session);
+  const n = slots.length;
+  const activities = slots.map((slot, i) => {
+    if (slot.kind === 'activity') {
+      const s = rt.starts[i];
+      let e = null;
+      if (i < n - 1) {
+        const nextSlot = slots[i + 1];
+        e = nextSlot.kind === 'presentation'
+          ? (rt.talkStarts[i + 1] ?? rt.starts[i + 1])
+          : rt.starts[i + 1];
+      } else {
+        e = rt.finishedAt;
+      }
+      return {
+        kind: 'activity',
+        name: slot.name,
+        plannedMin: slot.min || 0,
+        fill: !!slot.fill,
+        actualMs: (s != null && e != null) ? Math.max(0, e - s) : null,
+      };
+    }
+
+    const skipped = !!rt.skipped[i];
+    const tS = rt.talkStarts[i];
+    const tE = rt.talkEnds[i];
+    const qS = rt.qaStarts[i];
+    const qE = rt.qaEnds[i] ?? (i === n - 1 ? rt.finishedAt : null);
+    const talkActualMs = (!skipped && tS != null && tE != null) ? Math.max(0, tE - tS) : null;
+    const qaActualMs = (!skipped && qS != null && qE != null) ? Math.max(0, qE - qS) : null;
+    const totalActual = (talkActualMs != null || qaActualMs != null)
+      ? (talkActualMs || 0) + (qaActualMs || 0)
+      : null;
+
     return {
-      name: a.name,
-      plannedMin: a.min || 0,
-      actualMs: (s != null && e != null) ? Math.max(0, e - s) : null,
+      kind: 'presentation',
+      name: slot.name,
+      title: slot.title || '',
+      plannedMin: slot.talkMin + slot.qaMin,
+      talkPlannedMin: slot.talkMin,
+      qaPlannedMin: slot.qaMin,
+      talkActualMs,
+      qaActualMs,
+      actualMs: totalActual,
+      skipped,
     };
   });
+
+  const schedStart = sessionHasSchedule(session) ? +startDateFromHHMM(session.data.start) : actualSessionStartMs(session, rt);
+  const schedEnd = schedStart + sessionDurationMin(session) * 60000;
   return {
     id: uid(),
-    classId: cls.id,
-    className: cls.name,
-    scheduledStart: +startDate(cls),
-    scheduledEnd: classEndMs(cls),
-    actualStart: rt.starts[0] ?? null,
-    actualEnd: rt.finishedAt ?? null,
+    sessionType: session.kind === 'conference'
+      ? 'conference'
+      : (activePlanFor(session.data).mode === 'presentations' ? 'presentations' : 'class'),
+    classId: session.id,
+    className: session.data.name,
+    scheduledStart: schedStart,
+    scheduledEnd: schedEnd,
+    actualStart: actualSessionStartMs(session, rt),
+    actualEnd: rt.finishedAt ?? Date.now(),
     activities,
   };
 }
 
-// Recorded once per run, keyed by (class, actual start time) so re-finishing
-// after a Back (which doesn't get a new start time) updates the same record
-// instead of appending a duplicate.
-function recordHistoryIfComplete(cls, rt) {
-  if (rt.starts[0] == null) return;
-  const entry = buildHistoryEntry(cls, rt);
-  const idx = historyLog.findIndex((h) => h.classId === cls.id && h.actualStart === entry.actualStart);
+function recordHistoryIfComplete(session, rt) {
+  const actualStart = actualSessionStartMs(session, rt);
+  if (actualStart == null) return;
+  const entry = buildHistoryEntry(session, rt);
+  const idx = historyLog.findIndex((h) => h.classId === session.id && h.actualStart === entry.actualStart);
   if (idx >= 0) { entry.id = historyLog[idx].id; historyLog[idx] = entry; }
   else historyLog.push(entry);
   saveHistory();
   scheduleSyncPush(500);
+}
+
+// Mines your GitHub-synced run history for:
+// 1. Recent distinct regular class plans (prioritizing this class first)
+// 2. Most frequent individual activities + their typical duration & Rest behavior
+function computeHistorySuggestions(cls) {
+  const regularRuns = [...historyLog]
+    .filter((h) => (!h.sessionType || h.sessionType === 'class') && Array.isArray(h.activities) && h.activities.length)
+    .sort((a, b) => (b.actualStart || 0) - (a.actualStart || 0));
+
+  // Prioritize same class, then other classes
+  const prioritized = [
+    ...regularRuns.filter((h) => h.classId === cls.id || h.className === cls.name),
+    ...regularRuns.filter((h) => h.classId !== cls.id && h.className !== cls.name),
+  ];
+
+  const recentPlans = [];
+  const seenSig = new Set();
+  for (const h of prioritized) {
+    const acts = h.activities.map((a, idx) => {
+      const isLast = idx === h.activities.length - 1;
+      const inferredFill = Boolean(a.fill) || (isLast && a.plannedMin === 1 && (a.actualMs || 0) > 180000);
+      return { name: a.name, min: Math.max(1, Math.round(a.plannedMin || 5)), fill: inferredFill };
+    });
+    const sig = acts.map((a) => `${a.name.trim().toLowerCase()}:${a.fill ? '*' : a.min}`).join('|');
+    if (seenSig.has(sig)) continue;
+    seenSig.add(sig);
+    recentPlans.push({
+      label: acts.map((a) => `${a.name} ${a.fill ? '★' : a.min + 'm'}`).join(' · '),
+      fromClass: h.className,
+      activities: acts,
+    });
+    if (recentPlans.length >= 4) break;
+  }
+
+  // Frequency + median duration for individual activity pills
+  const stats = new Map();
+  for (const h of regularRuns) {
+    h.activities.forEach((a, idx) => {
+      const key = (a.name || '').trim().toLowerCase();
+      if (!key) return;
+      const isLast = idx === h.activities.length - 1;
+      const isFill = Boolean(a.fill) || (isLast && a.plannedMin === 1 && (a.actualMs || 0) > 180000);
+      if (!stats.has(key)) {
+        stats.set(key, { name: a.name.trim(), count: 0, mins: [], fillCount: 0 });
+      }
+      const st = stats.get(key);
+      st.count += 1;
+      if (isFill) st.fillCount += 1;
+      else st.mins.push(Math.max(1, Math.round(a.plannedMin || 5)));
+    });
+  }
+
+  const frequentActivities = [...stats.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 7)
+    .map((st) => {
+      const fill = st.fillCount > st.count * 0.5;
+      let med = 10;
+      if (st.mins.length) {
+        const sorted = st.mins.slice().sort((a, b) => a - b);
+        med = sorted[Math.floor(sorted.length / 2)];
+      }
+      return { name: st.name, min: med, fill, count: st.count };
+    });
+
+  // Fallback starter pills if brand-new browser has no history yet
+  if (!frequentActivities.length) {
+    frequentActivities.push(
+      { name: 'Logistics', min: 5, fill: false },
+      { name: 'Kahoot', min: 10, fill: false },
+      { name: 'Warm-up', min: 8, fill: false },
+      { name: 'Demo', min: 10, fill: false },
+      { name: 'In-class Activity', min: 1, fill: true },
+    );
+  }
+
+  return { recentPlans, frequentActivities };
 }
 
 /* ================= Formatting ================= */
@@ -374,10 +1083,6 @@ function fmtDur(ms) {
   return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-// A duration split into a main part and a seconds part meant to render
-// smaller and top-aligned next to it (e.g. big "4" with a small "32"
-// perched beside it) — shared by the big counter, activity durations, and
-// the progress bar's boundary times so seconds always look the same way.
 function durationSmallSecHTML(ms) {
   const t = Math.max(0, Math.round(ms / 1000));
   const h = Math.floor(t / 3600);
@@ -388,13 +1093,23 @@ function durationSmallSecHTML(ms) {
 }
 
 function renderBigDur(el, ms, prefix) {
-  el.innerHTML = `${prefix || ''}${durationSmallSecHTML(ms)}`;
+  const t = Math.max(0, Math.round(ms / 1000));
+  const hasHours = t >= 3600;
+  el.classList.toggle('has-hours', hasHours);
+  const isBig = el.classList.contains('big') || el.classList.contains('qt-big');
+  if (isBig) {
+    const h = Math.floor(t / 3600);
+    const m = Math.floor((t % 3600) / 60);
+    const s = t % 60;
+    const main = h ? `${h}:${pad(m)}` : `${m}`;
+    const preHTML = prefix ? `<span class="big-prefix">${esc(prefix)}</span>` : '';
+    el.innerHTML = `${preHTML}<span class="big-main">${main}</span><span class="small-sec">${pad(s)}</span>`;
+    return;
+  }
+  const preHTML = prefix ? esc(prefix) : '';
+  el.innerHTML = `${preHTML}${durationSmallSecHTML(ms)}`;
 }
 
-// The live clock, small-seconds styled like everything else. Built from
-// Intl's formatToParts (rather than a hand-rolled 12-hour format) so the
-// hour/minute/AM-PM stay locale-correct; only the "second" part and the
-// literal separator immediately before it are touched.
 function fmtClockSmallSecHTML(d) {
   const parts = new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }).formatToParts(d);
   let html = '';
@@ -405,52 +1120,116 @@ function fmtClockSmallSecHTML(d) {
   return html;
 }
 
+function fmtSubtleDate(d) {
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
 function fmt12(hhmm) {
-  const [h, m] = hhmm.split(':').map(Number);
-  const d = new Date();
-  d.setHours(h, m, 0, 0);
-  return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (!hhmm) return '';
+  return startDateFromHHMM(hhmm).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
 function fmt12Date(d) {
   return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-// Compact clock time without AM/PM, for the progress bar's boundary times
-// (no seconds — those stay reserved for each activity's own duration).
 function fmtHM(t) {
   const d = t instanceof Date ? t : new Date(t);
   const h = d.getHours() % 12 || 12;
   return `${h}:${pad(d.getMinutes())}`;
 }
 
-/* ================= Sound ================= */
+/* ================= Sound Cues ================= */
 
 let audioCtx = null;
-const beeped = new Set(); // "classId:index" keys already chimed
+const beeped = new Set();
 
-function chime() {
-  if (!prefs.sound) return;
+function ensureAudio() {
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+// Gentle single pre-end warning cue for Talk / Q&A
+function warnChime() {
+  if (!prefs.sound || !prefs.warnChime || IS_DISPLAY) return;
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    const t0 = audioCtx.currentTime;
+    const ctx = ensureAudio();
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 659.25; // E5 soft tone
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.24, t0 + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.32);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.35);
+  } catch { /* audio unavailable */ }
+}
+
+// Standard two-note end-of-activity / end-of-talk / end-of-Q&A chime
+function chime() {
+  if (!prefs.sound || IS_DISPLAY) return;
+  try {
+    const ctx = ensureAudio();
+    const t0 = ctx.currentTime;
     [0, 0.22].forEach((offset, i) => {
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
       osc.type = 'sine';
       osc.frequency.value = i === 0 ? 880 : 1174.66;
       gain.gain.setValueAtTime(0.0001, t0 + offset);
       gain.gain.exponentialRampToValueAtTime(0.35, t0 + offset + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + 0.18);
-      osc.connect(gain).connect(audioCtx.destination);
+      osc.connect(gain).connect(ctx.destination);
       osc.start(t0 + offset);
       osc.stop(t0 + offset + 0.2);
     });
   } catch { /* audio unavailable */ }
 }
 
-/* ================= Wake lock (keep projector screen on) ================= */
+// Distinct triple pulse when combined X+Y total cap is reached while still talking
+function capChime() {
+  if (!prefs.sound || IS_DISPLAY) return;
+  try {
+    const ctx = ensureAudio();
+    const t0 = ctx.currentTime;
+    [0, 0.18, 0.36].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = 987.77;
+      gain.gain.setValueAtTime(0.0001, t0 + offset);
+      gain.gain.exponentialRampToValueAtTime(0.3, t0 + offset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + 0.14);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t0 + offset);
+      osc.stop(t0 + offset + 0.16);
+    });
+  } catch { /* audio unavailable */ }
+}
+
+// Silent-room visual flash across the card border (and mirrored to Pop-Out Display)
+let flashTimer = null;
+function triggerVisualFlash(kind = 'warn', broadcast = true) {
+  if (!prefs.visualFlash) return;
+  const cls = kind === 'warn' ? 'flash-warn' : 'flash-over';
+  const card = $('#stage .card');
+  if (card) {
+    card.classList.remove('flash-warn', 'flash-over');
+    void card.offsetWidth; // restart keyframe animation cleanly
+    card.classList.add(cls);
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => card.classList.remove('flash-warn', 'flash-over'), 1800);
+  }
+  if (broadcast && !IS_DISPLAY && displayChannel) {
+    displayChannel.postMessage({ type: 'flash', kind });
+  }
+}
+
+/* ================= Wake Lock ================= */
 
 let wakeLock = null;
 
@@ -461,7 +1240,7 @@ async function ensureWakeLock() {
       wakeLock = await navigator.wakeLock.request('screen');
       wakeLock.addEventListener('release', () => { wakeLock = null; });
     }
-  } catch { /* not supported or denied */ }
+  } catch { /* unavailable */ }
 }
 
 function releaseWakeLock() {
@@ -472,516 +1251,2589 @@ function releaseWakeLock() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     ensureWakeLock();
-    maybePull();
+    if (!IS_DISPLAY) maybePull();
+  } else if (!IS_DISPLAY) {
+    flushPendingSync(true);
   }
 });
 
-/* ================= Rendering: class chips ================= */
+window.addEventListener('focus', () => {
+  if (!IS_DISPLAY) maybePull();
+});
 
-function renderChips() {
-  const nav = $('#class-chips');
-  const cls = currentClass();
-  const today = new Date();
-  nav.innerHTML = sortedClasses().map((c) => {
-    const rt = rtFor(c.id);
-    const isLive = rt.index >= 0 && !rt.done;
-    return `
-    <button class="chip ${cls && c.id === cls.id ? 'active' : ''} ${classMeetsOn(c, today) ? '' : 'not-today'}" data-class="${c.id}">
-      ${isLive ? '<span class="chip-live" title="Running now"></span>' : ''}
-      <span>${esc(c.name)}</span><span class="chip-time">${fmt12(c.start)}</span>
-    </button>`;
-  }).join('');
+window.addEventListener('pagehide', () => {
+  if (!IS_DISPLAY) flushPendingSync(true);
+});
+
+/* ================= Voice Cue Auto-Start (Web Speech API) ================= */
+
+function parseVoiceCues(str) {
+  return String(str || 'welcome, floor is yours, take it away')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
 }
 
-/* ================= Rendering: main stage ================= */
+function stopVoiceListening({ keepError = false } = {}) {
+  voiceActive = false;
+  voiceLastHeard = '';
+  if (!keepError) voiceError = '';
+  if (voiceRec) {
+    try { voiceRec.onend = null; voiceRec.onerror = null; voiceRec.onresult = null; voiceRec.stop(); } catch { /* noop */ }
+    voiceRec = null;
+  }
+}
 
-// One bar for the whole class: segments are sized by each activity's planned
-// share of the class duration; boundary times above them come from the live
-// projected schedule so they reflect drift and ±adjustments.
-function segBarHTML(cls) {
-  const acts = setFor(cls).activities;
-  if (!acts.length) return '';
-  const durs = acts.map((a, i) => actPlannedMs(cls, i));
-  const total = durs.reduce((s, d) => s + d, 0) || 1;
+function startVoiceListening(cueString) {
+  if (!SpeechRec) {
+    voiceError = 'Voice cue requires Chrome or Edge.';
+    renderStage();
+    return;
+  }
+  stopVoiceListening();
+  const cues = parseVoiceCues(cueString);
+  if (!cues.length) return;
 
-  const segs = acts.map((a, i) => {
-    const pct = (durs[i] / total) * 100;
+  const rec = new SpeechRec();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = navigator.language || 'en-US';
+
+  voiceRec = rec;
+  voiceActive = true;
+  voiceError = '';
+  voiceLastHeard = '';
+
+  rec.onresult = (event) => {
+    let transcript = '';
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      transcript += ' ' + event.results[i][0].transcript;
+    }
+    const clean = transcript.trim();
+    if (!clean) return;
+    voiceLastHeard = clean;
+    const heardEl = $('#voice-heard');
+    if (heardEl) heardEl.textContent = `"${clean.slice(-48)}"`;
+
+    const lower = clean.toLowerCase();
+    const matched = cues.find((cue) => lower.includes(cue));
+    if (matched) {
+      stopVoiceListening();
+      triggerGraceStart(3, `Heard "${matched}"`);
+    }
+  };
+
+  rec.onerror = (event) => {
+    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+      voiceError = 'Microphone permission denied.';
+      stopVoiceListening({ keepError: true });
+      renderStage();
+    } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
+      voiceError = `Mic error: ${event.error}`;
+    }
+  };
+
+  rec.onend = () => {
+    // Keep listening continuously while still on the Intro / Ready screen
+    if (voiceActive) {
+      try { rec.start(); } catch { voiceActive = false; }
+    }
+  };
+
+  try {
+    rec.start();
+  } catch (err) {
+    voiceError = err.message || 'Could not start microphone.';
+    voiceActive = false;
+  }
+  renderStage();
+}
+
+/* ================= Pop-Out Display Broadcast ================= */
+
+let lastBroadcastAt = 0;
+
+function openDisplayWindow() {
+  const url = `${location.origin}${location.pathname}?display=1`;
+  window.open(url, 'classTimerDisplay', 'width=1280,height=720');
+}
+
+function broadcastDisplayState(force = false) {
+  if (IS_DISPLAY || !displayChannel) return;
+  const now = Date.now();
+  if (!force && now - lastBroadcastAt < 220) return;
+  lastBroadcastAt = now;
+
+  const session = currentSession();
+  if (!session) {
+    displayChannel.postMessage({ type: 'state', theme: prefs.theme, payload: null });
+    return;
+  }
+  const rt = rtFor(session.id);
+  const slots = sessionSlots(session);
+  const slot = rt.index >= 0 ? slots[rt.index] : null;
+  const payload = {
+    sessionName: session.data.name,
+    sessionKind: session.kind,
+    planMode: session.kind === 'class' ? activePlanFor(session.data).mode : 'conference',
+    nowClockHTML: fmtClockSmallSecHTML(new Date(now)),
+    nowDate: fmtSubtleDate(new Date(now)),
+    windowText: $('#class-window')?.textContent || '',
+    driftText: $('#drift')?.textContent || '',
+    driftClass: $('#drift')?.className || 'class-drift',
+    cardState: $('#stage .card')?.className || 'card',
+    rtIndex: rt.index,
+    rtPhase: rt.phase,
+    rtDone: rt.done,
+    graceSec: rt.graceEndAt ? Math.max(0, Math.ceil((rt.graceEndAt - now) / 1000)) : null,
+    slotName: slot ? slot.name : '',
+    slotTitle: slot ? (slot.title || '') : '',
+    slotMeta: slot && slot.kind === 'presentation' ? `${slot.talkMin} min talk max · ${slot.qaMin} min Q&A max` : '',
+    miniLabelHTML: $('#stage .mini-label')?.innerHTML || '',
+    nowPillHTML: $('#stage .now-pill')?.innerHTML || '',
+    doneHeroHTML: $('#stage .done-hero')?.innerHTML || '',
+    bigHTML: ($('#act-remaining') || $('#pre-remaining'))?.innerHTML || '',
+    bigClass: ($('#act-remaining') || $('#pre-remaining'))?.className || 'big',
+    segBarHTML: $('#stage .segbar-wrap')?.outerHTML || '',
+  };
+  displayChannel.postMessage({
+    type: 'state',
+    theme: prefs.theme,
+    barStyle: resolvedBarStyle(),
+    phaseAura: prefs.phaseAura !== false,
+    colorArc: prefs.colorArc !== false,
+    payload,
+  });
+}
+
+function renderDisplayMirror(msg) {
+  if (msg.theme) {
+    prefs.theme = msg.theme;
+    applyTheme();
+  }
+  if (msg.barStyle) {
+    document.body.dataset.barStyle = msg.barStyle;
+    document.body.classList.toggle('bar-is-shader', SHADER_BAR_STYLES.has(msg.barStyle));
+  }
+  if (typeof msg.phaseAura === 'boolean') {
+    document.body.classList.toggle('no-aura', !msg.phaseAura);
+  }
+  if (typeof msg.colorArc === 'boolean') {
+    document.body.classList.toggle('no-color-arc', !msg.colorArc);
+  }
+  const stage = $('#stage');
+  const p = msg.payload;
+  if (!p) {
+    stage.innerHTML = `<section class="card onboarding"><h2>Class Timer Display</h2><p>Waiting for the main window…</p></section>`;
+    return;
+  }
+
+  let bodyHTML = '';
+  if (p.rtDone) {
+    bodyHTML = `
+      <div class="done">
+        <div class="done-hero">${p.doneHeroHTML || `<div class="done-mark">${ICO.check}</div><div class="done-text">${esc(p.sessionName)} Complete</div>`}</div>
+        ${p.segBarHTML}
+      </div>`;
+  } else if (p.rtPhase === 'ready') {
+    // Clean Audience Welcome Slide — NEVER shows advisor's private intro notes!
+    bodyHTML = `
+      <div class="welcome-slide">
+        <div class="welcome-kicker">${p.sessionKind === 'conference' ? 'Senior Conference' : 'Up Next'}</div>
+        <div class="welcome-name">${esc(p.slotName)}</div>
+        ${p.slotTitle ? `<div class="welcome-title">${esc(p.slotTitle)}</div>` : ''}
+        ${p.graceSec != null
+          ? `<div class="big" style="margin-top:1vmin">${p.graceSec}</div>`
+          : `<div class="welcome-sub">${esc(p.slotMeta || 'Starting shortly…')}</div>`}
+      </div>`;
+  } else if (p.rtIndex === -1) {
+    bodyHTML = `
+      <div class="pre">
+        <div class="mini-label">${p.miniLabelHTML}</div>
+        <div class="${esc(p.bigClass)}">${p.bigHTML}</div>
+        ${p.segBarHTML}
+      </div>`;
+  } else {
+    bodyHTML = `
+      <div class="activity">
+        <div class="mini-label">${p.miniLabelHTML}</div>
+        ${p.slotTitle ? `<div class="speaker-subline">${esc(p.slotTitle)}</div>` : ''}
+        <div class="counter-trio">
+          <div class="trio-left"></div>
+          <div class="trio-mid"><div class="${esc(p.bigClass)}">${p.bigHTML}</div></div>
+          <div class="trio-right"></div>
+        </div>
+        ${p.segBarHTML}
+      </div>`;
+  }
+
+  stage.innerHTML = `
+    <section class="${esc(p.cardState)}">
+      <div class="class-head">
+        <div class="class-title-col">
+          <div class="class-title">
+            <h2 class="class-name">${esc(p.sessionName)}</h2>
+            <span class="class-window">${esc(p.windowText)}</span>
+          </div>
+          <div class="${esc(p.driftClass)}">${esc(p.driftText)}</div>
+        </div>
+        <div class="now-pill">
+          ${p.nowPillHTML || `<span class="now-date">${esc(p.nowDate)}</span><span class="now-sep" aria-hidden="true"></span><span class="now-inline">${p.nowClockHTML}</span>`}
+        </div>
+        <div></div>
+      </div>
+      ${bodyHTML}
+    </section>`;
+  ensureBarShaderLoop();
+}
+
+/* ================= Rendering: Top Chips ================= */
+
+function renderChips() {
+  if (IS_DISPLAY) return;
+  const nav = $('#class-chips');
+  const active = currentSession();
+  const today = new Date();
+
+  const classChips = sortedClasses().map((c) => {
+    const rt = rtFor(c.id);
+    const isLive = rt.index >= 0 && !rt.done;
+    const isPres = activePlanFor(c).mode === 'presentations';
     return `
-      <div class="seg" data-i="${i}" style="flex-basis:${pct.toFixed(3)}%">
-        <div class="seg-fill" data-i="${i}"></div>
-        <div class="seg-label"><div class="seg-name">${esc(a.name)}</div><div class="seg-dur" data-i="${i}">${durationSmallSecHTML(durs[i])}</div></div>
+      <button class="chip ${active && c.id === active.id ? 'active' : ''} ${classMeetsOn(c, today) ? '' : 'not-today'}" data-session="${c.id}">
+        ${isLive ? '<span class="chip-live" title="Running now"></span>' : ''}
+        <span>${esc(c.name)}</span>
+        <span class="chip-time">${fmt12(c.start)}</span>
+        ${isPres ? '<span class="chip-mode">Pres</span>' : ''}
+      </button>`;
+  }).join('');
+
+  const confChips = config.conferences.map((conf) => {
+    const rt = rtFor(conf.id);
+    const isLive = rt.index >= 0 && !rt.done;
+    return `
+      <button class="chip chip-conf ${active && conf.id === active.id ? 'active' : ''}" data-session="${conf.id}">
+        ${isLive ? '<span class="chip-live" title="Running now"></span>' : ''}
+        ${ICO.gradCap}<span>${esc(conf.name)}</span>
+        ${conf.start ? `<span class="chip-time">${fmt12(conf.start)}</span>` : `<span class="chip-time">${conf.talkMin}+${conf.qaMin}m</span>`}
+      </button>`;
+  }).join('');
+
+  nav.innerHTML = classChips + confChips;
+}
+
+/* ================= Rendering: Segmented Progress Bar ================= */
+
+function segBarHTML(session, rt) {
+  const slots = sessionSlots(session);
+  if (!slots.length) return '';
+
+  const isRegular = session.kind === 'class' && activePlanFor(session.data).mode === 'regular';
+
+  if (isRegular) {
+    const durs = regularPlannedDurationsMs(session.data);
+    const total = Math.max(1, durs.reduce((s, d) => s + d, 0));
+    const segs = slots.map((a, i) => {
+      const pct = (durs[i] / total) * 100;
+      return `
+        <div class="seg" data-i="${i}" data-tone="${i % 4}" style="flex-basis:${pct.toFixed(3)}%">
+          <div class="seg-fill" data-i="${i}"></div>
+          <canvas class="seg-canvas" aria-hidden="true"></canvas>
+          <div class="seg-label">
+            <div class="seg-name">${esc(a.name)}</div>
+            <div class="seg-dur" data-i="${i}">${durationSmallSecHTML(durs[i])}</div>
+          </div>
+        </div>`;
+    }).join('');
+
+    let cum = 0;
+    const bounds = [0];
+    for (const d of durs) { cum += d; bounds.push(cum); }
+    const times = bounds.map((b, i) => {
+      const pct = (b / total) * 100;
+      const edge = i === 0 ? 'start' : i === bounds.length - 1 ? 'end' : 'mid';
+      return `<span class="seg-time ${edge}" data-i="${i}" style="left:${pct.toFixed(3)}%">—</span>`;
+    }).join('');
+
+    // Render touch/mouse drag-to-resize handles when Quick Plan is open on the live plan
+    const canDragHandles = plannerOpen && !IS_DISPLAY && slots.length > 1
+      && (plannerDateKey === isoDateKey() || (plannerDateKey === 'default' && !(session.data.datedPlans && session.data.datedPlans[isoDateKey()])));
+    const handles = canDragHandles
+      ? bounds.slice(1, -1).map((b, idx) => {
+          const pct = (b / total) * 100;
+          return `<div class="seg-handle" data-handle="${idx}" style="left:${pct.toFixed(3)}%" title="Drag to resize duration"></div>`;
+        }).join('')
+      : '';
+
+    return `
+      <div class="segbar-wrap">
+        <div class="seg-times">${times}</div>
+        <div class="segbar" id="segbar">${segs}${handles}</div>
+      </div>`;
+  }
+
+  // Presentations & Senior Conferences: supports plain Announcement segment,
+  // compound [Talk | Q&A] paired group segments, and live class Buffer!
+  const isClassPres = session.kind === 'class' && activePlanFor(session.data).mode === 'presentations';
+  const showBuffer = isClassPres && activePlanFor(session.data).presentations.showBuffer !== false;
+  const durs = slots.map((s, i) => (rt.skipped[i] ? 0 : slotPlannedMs(session, i)));
+  const sumSlots = durs.reduce((acc, d) => acc + d, 0);
+  const classDurMs = isClassPres ? sessionDurationMin(session) * 60000 : sumSlots;
+  const initBufferMs = showBuffer ? Math.max(0, classDurMs - sumSlots) : 0;
+  const total = Math.max(1, sumSlots + initBufferMs);
+
+  const segs = slots.map((slot, i) => {
+    const pct = (durs[i] / total) * 100;
+    const skipped = !!rt.skipped[i];
+    if (slot.kind === 'activity') {
+      return `
+        <div class="seg ${skipped ? 'skipped' : ''}" data-i="${i}" data-tone="${i % 4}" style="flex-basis:${pct.toFixed(3)}%">
+          <div class="seg-fill" data-i="${i}"></div>
+          <canvas class="seg-canvas" aria-hidden="true"></canvas>
+          <div class="seg-label">
+            <div class="seg-name">${esc(slot.name)}</div>
+            <div class="seg-dur" data-i="${i}">${durationSmallSecHTML(durs[i])}</div>
+          </div>
+        </div>`;
+    }
+
+    const cap = Math.max(1, slot.talkMin + slot.qaMin);
+    const talkPct = (slot.talkMin / cap) * 100;
+    const qaPct = (slot.qaMin / cap) * 100;
+    return `
+      <div class="seg-compound ${skipped ? 'skipped' : ''}" data-ci="${i}" data-tone="${i % 4}" style="flex-basis:${pct.toFixed(3)}%">
+        <div class="seg-compound-head" title="${esc(slot.name)}">${esc(slot.name)}</div>
+        <div class="seg-compound-subs">
+          <div class="seg-sub seg-sub-talk" data-i="${i}" data-sub="talk" style="flex-basis:${talkPct.toFixed(2)}%">
+            <div class="seg-fill"></div>
+            <canvas class="seg-canvas" aria-hidden="true"></canvas>
+            <div class="seg-label"><div class="seg-dur">${slot.talkMin}m</div></div>
+          </div>
+          ${slot.qaMin > 0 || slot.rollUnusedToQa ? `
+          <div class="seg-sub seg-sub-qa" data-i="${i}" data-sub="qa" style="flex-basis:${Math.max(qaPct, 14).toFixed(2)}%">
+            <div class="seg-fill qa-fill"></div>
+            <canvas class="seg-canvas" aria-hidden="true"></canvas>
+            <div class="seg-label"><div class="seg-dur">${slot.qaMin ? slot.qaMin + 'm' : 'Q&A'}</div></div>
+          </div>` : ''}
+        </div>
       </div>`;
   }).join('');
 
-  let cum = 0;
-  const bounds = [0];
-  for (const d of durs) { cum += d; bounds.push(cum); }
-  const times = bounds.map((b, i) => {
-    const pct = (b / total) * 100;
-    const edge = i === 0 ? 'start' : i === bounds.length - 1 ? 'end' : 'mid';
-    return `<span class="seg-time ${edge}" data-i="${i}" style="left:${pct.toFixed(3)}%">—</span>`;
-  }).join('');
+  const bufferHTML = showBuffer ? `
+    <div class="seg seg-buffer ${initBufferMs <= 0 ? 'empty' : ''}" id="seg-buffer" style="flex-basis:${((initBufferMs / total) * 100).toFixed(3)}%">
+      <div class="seg-label">
+        <div class="seg-name">Buffer</div>
+        <div class="seg-dur" id="seg-buffer-dur">${durationSmallSecHTML(initBufferMs)}</div>
+      </div>
+    </div>` : '';
+
+  let timesHTML = '';
+  if (isClassPres) {
+    const count = slots.length + (showBuffer ? 1 : 0);
+    const timeSpans = [];
+    for (let i = 0; i <= count; i++) {
+      const edge = i === 0 ? 'start' : i === count ? 'end' : 'mid';
+      timeSpans.push(`<span class="seg-time ${edge}" data-pi="${i}" style="left:0%">—</span>`);
+    }
+    timesHTML = `<div class="seg-times">${timeSpans.join('')}</div>`;
+  }
 
   return `
     <div class="segbar-wrap">
-      <div class="seg-times">${times}</div>
-      <div class="segbar" id="segbar">${segs}</div>
+      ${timesHTML}
+      <div class="segbar" id="segbar">${segs}${bufferHTML}</div>
+    </div>`;
+}
+
+/* ================= Rendering: Inline Quick Planner ================= */
+
+function renderQuickPlannerHTML(session) {
+  if (!plannerOpen || !session) return '';
+
+  if (session.kind === 'conference') {
+    const conf = session.data;
+    return `
+      <div class="planner" id="planner-drawer">
+        <div class="planner-head">
+          <strong>🎓 Configure ${esc(conf.name)}</strong>
+          <div style="display:flex;align-items:center;gap:0.45rem">
+            ${sync.token
+              ? '<button class="btn xs ghost" data-paction="sync-now" title="Save to GitHub Gist now">☁ Save to Gist</button>'
+              : '<button class="btn xs ghost" data-paction="open-sync" title="Connect Gist to sync with laptop/tablet">☁ Sync to Gist…</button>'
+            }
+            <button id="btn-close-planner" class="btn xs ghost">Done</button>
+          </div>
+        </div>
+
+        <div class="pres-grid">
+          <div class="field-stack">
+            <label>Talk max X (min)</label>
+            <input class="in" type="number" min="1" max="120" data-pfield="conf-talk" value="${conf.talkMin}">
+          </div>
+          <div class="field-stack">
+            <label>Q&amp;A max Y (min)</label>
+            <input class="in" type="number" min="0" max="60" data-pfield="conf-qa" value="${conf.qaMin}">
+          </div>
+          <div class="field-stack">
+            <label>Talk signal before end (min)</label>
+            <input class="in" type="number" min="0" max="30" data-pfield="conf-talk-warn" value="${conf.talkWarnMin}">
+          </div>
+          <div class="field-stack">
+            <label>Q&amp;A signal before end</label>
+            <select class="in" data-pfield="conf-qa-warn">
+              <option value="0" ${conf.qaWarnSec === 0 ? 'selected' : ''}>Off</option>
+              <option value="30" ${conf.qaWarnSec === 30 ? 'selected' : ''}>30 sec</option>
+              <option value="60" ${conf.qaWarnSec === 60 ? 'selected' : ''}>1 min</option>
+              <option value="120" ${conf.qaWarnSec === 120 ? 'selected' : ''}>2 min</option>
+            </select>
+          </div>
+          <div class="field-stack">
+            <label>Auto-start at (optional)</label>
+            <input class="in" type="time" data-pfield="conf-start" value="${esc(conf.start || '')}">
+          </div>
+          <div class="field-stack">
+            <label>Timed Intro (sec)</label>
+            <input class="in" type="number" min="15" max="600" data-pfield="conf-intro-sec" value="${conf.introTimedSec}">
+          </div>
+        </div>
+
+        <div class="field-stack">
+          <label>Voice Auto-Start cue phrases (comma-separated)</label>
+          <input class="in" type="text" data-pfield="conf-cues" value="${esc(conf.voiceCues)}" placeholder="welcome, floor is yours, take it away">
+        </div>
+
+        <div class="planner-checks">
+          <label class="check"><input type="checkbox" data-pfield="conf-handoff" ${conf.handoffPause !== false ? 'checked' : ''}> Pause on Intro screen between speakers</label>
+          <label class="check"><input type="checkbox" data-pfield="conf-roll" ${conf.rollUnusedToQa ? 'checked' : ''}> Roll unused talk time into Q&amp;A</label>
+        </div>
+
+        <div class="suggest-group">
+          <div class="suggest-label">Speakers &amp; Advisor Intro Notes</div>
+          <div class="plan-rows">
+            ${conf.speakers.map((sp, i) => `
+              <div class="group-edit-card" data-sp="${sp.id}">
+                <div class="group-edit-head">
+                  <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Speaker name">
+                  <input class="in" data-pfield="sp-title" value="${esc(sp.title)}" placeholder="Talk / thesis title (optional)">
+                  <button class="icon-btn" data-paction="sp-up" ${i === 0 ? 'disabled' : ''} title="Move up">↑</button>
+                  <button class="icon-btn" data-paction="sp-down" ${i === conf.speakers.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
+                  <button class="icon-btn" data-paction="del-sp" ${conf.speakers.length <= 1 ? 'disabled' : ''} title="Remove speaker">✕</button>
+                </div>
+                <textarea class="in group-notes-in" data-pfield="sp-notes" placeholder="Advisor intro notes (one bullet per line — hidden automatically once talk starts)">${esc(sp.notes)}</textarea>
+              </div>`).join('')}
+          </div>
+          <div>
+            <button class="btn small" data-paction="add-sp">+ Add speaker</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // Class Quick Planner (Regular OR Presentations, Default OR Date-Pinned)
+  const cls = session.data;
+  const plan = getEditablePlan(cls, { mutate: false });
+  const mode = plan.mode;
+  const otherClasses = sortedClasses().filter((c) => c.id !== cls.id);
+  const classDur = sessionDurationMin(session);
+  const upcoming = upcomingMeetingDates(cls, 4);
+  const isDated = plannerDateKey !== 'default';
+  const hasCustomOnDate = isDated && Boolean(cls.datedPlans && cls.datedPlans[plannerDateKey]);
+
+  const dateBarHTML = `
+    <div class="plan-date-bar">
+      <span class="suggest-label" style="margin-right:0.2rem">Plan for:</span>
+      <button class="date-pill ${!isDated ? 'active' : ''}" data-paction="set-plan-date" data-date="default">Default</button>
+      ${upcoming.map((dk) => {
+        const hasCus = Boolean(cls.datedPlans && cls.datedPlans[dk]);
+        return `<button class="date-pill ${plannerDateKey === dk ? 'active' : ''}" data-paction="set-plan-date" data-date="${dk}">
+          ${hasCus ? '<span class="date-pill-dot" title="Custom plan scheduled"></span>' : ''}${esc(fmtShortISODate(dk))}
+        </button>`;
+      }).join('')}
+      <input type="date" class="in" style="min-height:2rem;padding:0.2rem 0.5rem;font-size:0.8rem" data-pfield="pick-plan-date" value="${isDated ? plannerDateKey : ''}" title="Pick any date to plan ahead">
+      ${hasCustomOnDate ? `<button class="btn xs ghost" data-paction="clear-plan-date" title="Revert this date to Default">Clear override</button>` : ''}
+    </div>`;
+
+  let modeBody = '';
+  if (mode === 'regular') {
+    const resolvedDurs = regularPlannedDurationsMs(cls, plan);
+    const { recentPlans, frequentActivities } = computeHistorySuggestions(cls);
+    const templates = config.activitySets || [];
+
+    modeBody = `
+      <div class="quick-syntax-row">
+        <input id="quick-syntax-input" class="in" type="text" placeholder='Quick type: "logi 5, kahoot 10, ICA *" (use * for rest of class)'>
+        <button class="btn small accent-outline" data-paction="parse-syntax">Build ↵</button>
+      </div>
+
+      ${recentPlans.length ? `
+      <div class="suggest-group">
+        <div class="suggest-label">Reuse recent session (from history)</div>
+        <div class="pill-strip">
+          ${recentPlans.map((rp, idx) => `
+            <button class="suggest-pill" data-paction="load-recent" data-idx="${idx}" title="From ${esc(rp.fromClass)}">${esc(rp.label)}</button>`).join('')}
+        </div>
+      </div>` : ''}
+
+      <div class="suggest-group">
+        <div class="suggest-label">Quick-add frequent activities</div>
+        <div class="pill-strip">
+          ${frequentActivities.map((fa) => `
+            <button class="suggest-pill dashed" data-paction="quick-add" data-name="${esc(fa.name)}" data-min="${fa.min}" data-fill="${fa.fill ? '1' : '0'}">
+              + ${esc(fa.name)} (${fa.fill ? 'Rest' : fa.min + 'm'})
+            </button>`).join('')}
+        </div>
+      </div>
+
+      ${templates.length ? `
+      <div class="suggest-group">
+        <div class="suggest-label">Saved templates</div>
+        <div class="pill-strip">
+          ${templates.map((t) => `
+            <button class="suggest-pill" data-paction="load-template" data-tid="${t.id}">${esc(t.name)}</button>`).join('')}
+        </div>
+      </div>` : ''}
+
+      <div class="plan-rows">
+        ${plan.activities.map((a, i) => `
+          <div class="plan-row" data-act="${a.id}">
+            <input class="in plan-name" data-pfield="act-name" value="${esc(a.name)}" placeholder="Activity name">
+            ${a.fill
+              ? `<span class="fill-badge">Rest · ${Math.round((resolvedDurs[i] || 0) / 60000)}m</span>`
+              : `<input class="in plan-min" data-pfield="act-min" type="number" min="1" value="${a.min}"><span class="unit">min</span>`
+            }
+            <button class="btn xs btn-fill ${a.fill ? 'active' : ''}" data-paction="toggle-fill" title="Automatically fill the rest of class time">${a.fill ? '★ Rest' : 'Rest'}</button>
+            <button class="icon-btn" data-paction="act-up" ${i === 0 ? 'disabled' : ''} title="Move up">↑</button>
+            <button class="icon-btn" data-paction="act-down" ${i === plan.activities.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
+            <button class="icon-btn" data-paction="del-act" ${plan.activities.length <= 1 ? 'disabled' : ''} title="Remove">✕</button>
+          </div>`).join('')}
+      </div>
+
+      <div class="data-row" style="margin-bottom:0;align-items:center">
+        <button class="btn small" data-paction="add-act">+ Add activity</button>
+        <button class="btn small ghost" data-paction="save-template">Save as template</button>
+        <span class="unit" style="margin-left:auto">Tip: drag dividers on the bar above to resize</span>
+      </div>`;
+  } else {
+    const p = plan.presentations;
+    const cap = p.talkMin + p.qaMin;
+    const plannedTotal = (p.announceMin || 0) + p.groups.length * cap;
+    const diff = classDur - plannedTotal;
+
+    modeBody = `
+      <div class="pres-grid">
+        <div class="field-stack">
+          <label>Announcements (min)</label>
+          <input class="in" type="number" min="0" max="30" data-pfield="p-ann" value="${p.announceMin}">
+        </div>
+        <div class="field-stack">
+          <label>Groups</label>
+          <input class="in" type="number" min="1" max="15" data-pfield="p-count" value="${p.groups.length}">
+        </div>
+        <div class="field-stack">
+          <label>Talk max X (min)</label>
+          <input class="in" type="number" min="1" max="60" data-pfield="p-talk" value="${p.talkMin}">
+        </div>
+        <div class="field-stack">
+          <label>Q&amp;A max Y (min)</label>
+          <input class="in" type="number" min="0" max="30" data-pfield="p-qa" value="${p.qaMin}">
+        </div>
+        <div class="field-stack">
+          <label>Talk signal (min before end)</label>
+          <input class="in" type="number" min="0" max="20" data-pfield="p-talk-warn" value="${p.talkWarnMin}">
+        </div>
+        <div class="field-stack">
+          <label>Q&amp;A signal (before end)</label>
+          <select class="in" data-pfield="p-qa-warn">
+            <option value="0" ${p.qaWarnSec === 0 ? 'selected' : ''}>Off</option>
+            <option value="30" ${p.qaWarnSec === 30 ? 'selected' : ''}>30 sec</option>
+            <option value="60" ${p.qaWarnSec === 60 ? 'selected' : ''}>1 min</option>
+            <option value="120" ${p.qaWarnSec === 120 ? 'selected' : ''}>2 min</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="budget-bar ${diff < 0 ? 'over' : ''}">
+        <span>${p.announceMin > 0 ? `${p.announceMin}m + ` : ''}${p.groups.length} × (${p.talkMin}+${p.qaMin}m) = <strong>${plannedTotal}m</strong> of ${classDur}m class (${diff >= 0 ? `${diff}m buffer` : `${Math.abs(diff)}m over`})</span>
+        ${diff < 0 ? '<button class="btn xs accent-outline" data-paction="autofit-pres">Auto-fit X</button>' : ''}
+      </div>
+
+      <div class="planner-checks">
+        <label class="check"><input type="checkbox" data-pfield="p-handoff" ${p.handoffPause !== false ? 'checked' : ''}> Pause between groups (handoff)</label>
+        <label class="check"><input type="checkbox" data-pfield="p-roll" ${p.rollUnusedToQa ? 'checked' : ''}> Roll unused talk time into Q&amp;A</label>
+        <label class="check"><input type="checkbox" data-pfield="p-buffer" ${p.showBuffer !== false ? 'checked' : ''}> Show buffer on progress bar</label>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:0.55rem">
+        <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center">
+          <button class="btn xs ghost" data-paction="toggle-groups-edit">
+            ${plannerGroupsExpanded ? '▾ Hide group names &amp; intro notes' : `▸ Customize ${p.groups.length} groups`}
+          </button>
+          <button class="btn xs" data-paction="toggle-paste">Paste names</button>
+          <button class="btn xs" data-paction="shuffle-groups" title="Randomize group presentation order">Shuffle order</button>
+        </div>
+
+        ${pasteBoxOpen ? `
+          <div class="paste-box">
+            <textarea id="paste-groups-input" class="in" placeholder="Paste one team or student per line (optional: Team Alpha — Smart Grid)"></textarea>
+            <div style="display:flex;gap:0.45rem;justify-content:flex-end">
+              <button class="btn xs ghost" data-paction="toggle-paste">Cancel</button>
+              <button class="btn xs accent-outline" data-paction="apply-paste">Apply list</button>
+            </div>
+          </div>` : ''}
+
+        ${plannerGroupsExpanded ? `
+          <div class="plan-rows">
+            ${p.groups.map((g, idx) => `
+              <div class="group-edit-card" data-grp="${g.id}">
+                <div class="group-edit-head">
+                  <input class="in" data-pfield="grp-name" value="${esc(g.name)}" placeholder="Group ${idx + 1}">
+                  <input class="in" data-pfield="grp-title" value="${esc(g.title)}" placeholder="Project title (optional)">
+                  <button class="icon-btn" data-paction="grp-up" ${idx === 0 ? 'disabled' : ''} title="Move group up">↑</button>
+                  <button class="icon-btn" data-paction="grp-down" ${idx === p.groups.length - 1 ? 'disabled' : ''} title="Move group down">↓</button>
+                  <button class="icon-btn" data-paction="del-grp" ${p.groups.length <= 1 ? 'disabled' : ''} title="Remove group">✕</button>
+                </div>
+                <textarea class="in group-notes-in" data-pfield="grp-notes" placeholder="Optional intro bullets for this group">${esc(g.notes)}</textarea>
+              </div>`).join('')}
+          </div>` : ''}
+      </div>`;
+  }
+
+  return `
+    <div class="planner" id="planner-drawer">
+      ${dateBarHTML}
+      <div class="planner-head">
+        <div class="planner-tabs" role="tablist">
+          <button class="planner-tab ${mode === 'regular' ? 'active' : ''}" data-paction="set-mode" data-mode="regular">Regular Class</button>
+          <button class="planner-tab ${mode === 'presentations' ? 'active' : ''}" data-paction="set-mode" data-mode="presentations">Presentation Day</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:0.45rem">
+          ${isDated ? `<span class="date-plan-badge">${esc(fmtShortISODate(plannerDateKey))}${hasCustomOnDate ? '' : ' (inherits Default)'}</span>` : ''}
+          ${sync.token
+            ? '<button class="btn xs ghost" data-paction="sync-now" title="Save to GitHub Gist now">Save to Gist</button>'
+            : '<button class="btn xs ghost" data-paction="open-sync" title="Connect Gist to sync with laptop/tablet">Sync to Gist…</button>'
+          }
+          <button id="btn-close-planner" class="btn xs ghost">Done</button>
+        </div>
+      </div>
+
+      ${modeBody}
+
+      ${otherClasses.length ? `
+      <div class="apply-strip">
+        <div class="apply-targets">
+          <span class="muted" style="margin:0">Also apply${isDated ? ` (${esc(fmtShortISODate(plannerDateKey))})` : ''} to:</span>
+          ${otherClasses.map((oc) => `
+            <label class="apply-pill">
+              <input type="checkbox" data-apply-id="${oc.id}" ${selectedApplyTargets.has(oc.id) ? 'checked' : ''}>
+              <span>${esc(oc.name)}</span>
+            </label>`).join('')}
+        </div>
+        <button class="btn small accent-outline" data-paction="apply-selected">Apply to selected</button>
+      </div>` : ''}
+    </div>`;
+}
+
+/* ================= Rendering: Main Stage ================= */
+
+function renderIntroOrHandoffHTML(session, rt, slot) {
+  const isConf = session.kind === 'conference';
+  const notesLines = (slot.notes || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  const cuesText = isConf ? session.data.voiceCues : 'welcome, floor is yours, take it away';
+  const introTimedSec = isConf ? session.data.introTimedSec : 60;
+  const slots = sessionSlots(session);
+  const hasMultiple = slots.length > 1;
+  const now = Date.now();
+
+  // Active grace countdown (Walk-away Delay or Voice Cue triggered!)
+  if (rt.graceEndAt && rt.graceEndAt > now) {
+    const secs = Math.max(1, Math.ceil((rt.graceEndAt - now) / 1000));
+    return `
+      <div class="grace-stage">
+        <div class="grace-reason">${esc(rt.graceReason || 'Starting soon')} · Hiding intro notes</div>
+        <div class="grace-title">Starting ${esc(slot.name)}’s ${slot.talkMin}:00 talk in</div>
+        <div class="big" id="grace-countdown">${secs}</div>
+        <div class="grace-actions">
+          <button id="btn-cancel-grace" class="btn danger">✕ Cancel</button>
+          <button id="btn-start-talk-now" class="btn primary">Start Now ▸</button>
+        </div>
+      </div>`;
+  }
+
+  // Optional scheduled start note on Conference Intro screen
+  let schedHTML = '';
+  if (isConf && sessionHasSchedule(session) && rt.index === 0) {
+    const target = nextScheduledStart(session, now);
+    if (target > now) {
+      schedHTML = `<span class="phase-pill">Auto-starts at ${fmt12(session.data.start)} · in <span id="intro-sched-rem">${fmtDur(target - now)}</span></span>`;
+    }
+  }
+
+  return `
+    <div class="intro-stage">
+      <div class="intro-card">
+        <div class="intro-top">
+          <div style="min-width:0;flex:1">
+            <div class="intro-kicker">${isConf ? 'Advisor Intro Stage' : 'Between-Group Handoff'} ${schedHTML}</div>
+            <div class="intro-speaker">${esc(slot.name)}</div>
+            ${slot.title ? `<div class="intro-title">${esc(slot.title)}</div>` : ''}
+            <div class="intro-meta">
+              ${slot.talkMin} min Talk max (signal @ ${slot.talkWarnMin}m) · ${slot.qaMin} min Q&amp;A max · ${slot.rollUnusedToQa ? 'Unused talk rolls into Q&A' : `Total cap ${slot.talkMin + slot.qaMin}m`}
+            </div>
+          </div>
+          <div style="display:flex;gap:0.5rem;align-items:center">
+            <button id="btn-edit-intro" class="btn xs ghost">${inlineIntroEdit ? 'Done editing' : '✎ Notes'}</button>
+          </div>
+        </div>
+
+        ${inlineIntroEdit ? `
+          <div style="margin-top:0.85rem;display:flex;flex-direction:column;gap:0.5rem">
+            <input id="inline-spk-name" class="in" value="${esc(slot.name)}" placeholder="Speaker / Group name">
+            <input id="inline-spk-title" class="in" value="${esc(slot.title)}" placeholder="Presentation / thesis title">
+            <textarea id="inline-spk-notes" class="in group-notes-in" placeholder="Advisor intro notes (one bullet per line — disappears when talk starts)">${esc(slot.notes)}</textarea>
+          </div>` : (notesLines.length ? `
+          <div class="intro-notes">
+            <ul>${notesLines.map((line) => `<li>${esc(line.replace(/^[•\-*]\s*/, ''))}</li>`).join('')}</ul>
+          </div>` : `
+          <p class="muted" style="margin:0.75rem 0 0">Tap <strong>✎ Notes</strong> if you want to read your speaker introduction right from this screen.</p>`)}
+
+        ${rt.introStartedAt ? `
+          <div class="intro-progress-wrap">
+            <span class="unit">Intro auto-rolling into talk</span>
+            <div class="intro-progress-track"><div class="intro-progress-fill" id="intro-prog-fill" style="width:0%"></div></div>
+            <span class="unit tabular" id="intro-prog-rem">—</span>
+            <button id="btn-stop-timed-intro" class="btn xs ghost">Stop</button>
+          </div>` : ''}
+      </div>
+
+      <div class="autostart-dock">
+        <div class="autostart-row">
+          <span class="autostart-label">Hands-free auto-start (while introducing)</span>
+          <div class="autostart-btns">
+            <button class="btn small" data-delay="5">⏳ 5s delay</button>
+            <button class="btn small" data-delay="10">⏳ 10s delay</button>
+            <button class="btn small" data-delay="15">⏳ 15s delay</button>
+            <button id="btn-timed-intro" class="btn small">⏱ Timed intro (${fmtDur(introTimedSec * 1000)})</button>
+            <button id="btn-voice-toggle" class="btn small ${voiceActive ? 'accent-outline' : ''}" ${SpeechRec ? '' : 'disabled title="Voice cue requires Chrome or Edge"'}>
+              ${voiceActive ? '🎙 Listening… (Stop)' : '🎙 Voice cue'}
+            </button>
+          </div>
+        </div>
+        <div class="autostart-row">
+          <label class="check" style="margin:0;font-size:0.84rem">
+            <input type="checkbox" id="chk-inline-roll" ${slot.rollUnusedToQa ? 'checked' : ''}>
+            <span>Roll unused talk time into Q&amp;A</span>
+          </label>
+          <span class="unit">${slot.rollUnusedToQa ? `Unused talk expands Q&A up to ${slot.talkMin + slot.qaMin}m total` : `Q&A capped at ${slot.qaMin}m max (overrun still shrinks Q&A)`}</span>
+        </div>
+        ${voiceActive ? `
+          <div class="voice-status">
+            <span class="voice-dot"></span>
+            <span>Listening for: <strong>${esc(cuesText)}</strong></span>
+            <span class="voice-heard" id="voice-heard">${voiceLastHeard ? `"${esc(voiceLastHeard.slice(-48))}"` : ''}</span>
+          </div>` : (voiceError ? `<div class="sync-status error" style="margin:0">${esc(voiceError)}</div>` : '')}
+      </div>
+
+      ${segBarHTML(session, rt)}
+
+      <div class="act-foot">
+        <div class="adjust">
+          ${rt.index > 0 ? '<button id="btn-back" class="btn ghost">◂ Back</button>' : ''}
+          ${hasMultiple ? '<button id="btn-skip-slot" class="btn ghost" title="Skip absent group or presenter">Skip ⏭</button>' : ''}
+        </div>
+        <div class="foot-btns">
+          <button id="btn-start-talk-now" class="btn primary">▸ Start ${esc(slot.name)} (${slot.talkMin}m)</button>
+        </div>
+      </div>
     </div>`;
 }
 
 function renderStage() {
+  if (IS_DISPLAY) return;
   const stage = $('#stage');
-  const cls = currentClass();
+  const session = currentSession();
 
-  if (!cls) {
+  if (!session) {
     stage.innerHTML = `
       <section class="card onboarding">
         <h2>Welcome to Class Timer</h2>
-        <p>Add your classes and activities to get started.</p>
+        <p>Add your classes or launch a Senior Conference to get started.</p>
         <button id="btn-open-setup" class="btn primary">Open Setup</button>
       </section>`;
     $('#btn-open-setup').addEventListener('click', openSettings);
     return;
   }
 
-  const rt = rtFor(cls.id);
-  const acts = setFor(cls).activities;
+  const rt = rtFor(session.id);
+  const slots = sessionSlots(session);
+  const isConf = session.kind === 'conference';
+
+  // Ensure voice listening stops if we are not on a Ready screen
+  if (!(rt.index >= 0 && !rt.done && rt.phase === 'ready') && voiceActive) {
+    stopVoiceListening();
+  }
+
+  // If conference has never been started yet and has speakers, land straight on
+  // Speaker 1's Advisor Intro Stage so you can immediately read notes or auto-start!
+  if (isConf && rt.index === -1 && !rt.done && slots.length) {
+    rt.index = 0;
+    rt.phase = 'ready';
+    saveRuntime();
+  }
+
+  const activeSlot = (!rt.done && rt.index >= 0) ? slots[rt.index] : null;
+  const isLastSlot = rt.index === slots.length - 1;
+  const todayPlan = session.kind === 'class' ? activePlanFor(session.data) : null;
+  const hasTodayDateOverride = session.kind === 'class' && Boolean(session.data.datedPlans && session.data.datedPlans[isoDateKey()]);
+  const showPresStat = Boolean(activeSlot && activeSlot.kind === 'presentation' && rt.phase !== 'ready');
+  const showClassLeft = Boolean(
+    session.kind === 'class' && !rt.done && rt.index >= 0
+    && (todayPlan.mode === 'presentations' || !isLastSlot)
+  );
 
   const head = `
     <div class="class-head">
       <div class="class-title-col">
         <div class="class-title">
-          <h2 class="class-name" title="${esc(cls.name)}">${esc(cls.name)}</h2>
+          <h2 class="class-name" title="${esc(session.data.name)}">${esc(session.data.name)}</h2>
           <span class="class-window" id="class-window"></span>
+          ${hasTodayDateOverride ? `<span class="date-plan-badge" title="Using today's custom scheduled plan">${esc(fmtShortISODate(isoDateKey()))} plan</span>` : ''}
         </div>
         <div class="class-drift" id="drift"></div>
       </div>
-      <div class="now-inline" id="now-clock">—</div>
-      <button id="btn-restart" class="icon-btn bordered" title="Restart this class from the beginning" ${rt.index === -1 && !rt.done ? 'disabled' : ''}>↺</button>
+      <div class="now-pill">
+        <span class="now-date" id="now-date"></span>
+        <span class="now-sep" aria-hidden="true"></span>
+        <span class="now-inline" id="now-clock">—</span>
+        ${showPresStat ? `
+          <span class="now-sep" aria-hidden="true"></span>
+          <span class="now-metric" id="left-stat-pill">
+            <span class="stat-pill-lbl" id="left-stat-label">${rt.phase === 'talk' ? 'Q&amp;A Reserve' : 'Talk'}</span>
+            <span class="stat-pill-val" id="left-stat-val">—</span>
+          </span>` : ''}
+        ${showClassLeft ? `
+          <span class="now-sep" aria-hidden="true"></span>
+          <span class="now-metric" id="right-stat-pill">
+            <span class="stat-pill-lbl" id="right-stat-label">Class Left</span>
+            <span class="stat-pill-val" id="class-time-left">—</span>
+          </span>` : ''}
+      </div>
+      <div class="head-actions">
+        <button id="btn-quick-plan" class="btn small ${plannerOpen ? 'accent-outline' : 'ghost'}" title="Quick Plan (P)">${ICO.edit}<span>Plan</span></button>
+        <button id="btn-restart" class="icon-btn bordered" title="Restart from the beginning" aria-label="Restart" ${rt.index === -1 && !rt.done && !isConf ? 'disabled' : ''}>${ICO.rotateCcw}</button>
+      </div>
     </div>`;
 
-  let body;
+  // Speaker roster quick-jump pills on Senior Conferences
+  const rosterHTML = isConf && slots.length > 1 ? `
+    <div class="roster-strip">
+      ${slots.map((sp, i) => `
+        <button class="roster-pill ${rt.index === i && !rt.done ? 'active' : ''} ${rt.skipped[i] ? 'skipped' : ''} ${(rt.qaEnds[i] || rt.done) ? 'done' : ''}" data-jump-speaker="${i}">
+          ${i + 1}. ${esc(sp.name)}
+        </button>`).join('')}
+    </div>` : '';
+
+  let body = '';
   if (rt.done) {
+    const startMs = actualSessionStartMs(session, rt);
+    const endMs = rt.finishedAt || Date.now();
+    const elapsedTotalMs = Math.max(0, endMs - startMs);
+    const schedEndMs = sessionHasSchedule(session) ? sessionEndMs(session) : null;
+    const driftMin = schedEndMs != null ? Math.round((endMs - schedEndMs) / 60000) : null;
+    const driftPill = driftMin == null
+      ? ''
+      : Math.abs(driftMin) <= 1
+        ? '<span class="done-pill good">On time</span>'
+        : `<span class="done-pill ${driftMin > 0 ? 'warn' : 'good'}">${Math.abs(driftMin)}m ${driftMin > 0 ? 'over' : 'ahead'}</span>`;
+
+    const breakdownHTML = slots.map((slot, i) => {
+      if (rt.skipped[i]) {
+        return `<div class="done-item"><span class="done-item-name">${esc(slot.name)}</span><span class="done-item-val">Skipped</span></div>`;
+      }
+      if (slot.kind === 'presentation') {
+        const tMs = (rt.talkStarts[i] != null && rt.talkEnds[i] != null) ? Math.max(0, rt.talkEnds[i] - rt.talkStarts[i]) : null;
+        const qMs = (rt.qaStarts[i] != null && rt.qaEnds[i] != null) ? Math.max(0, rt.qaEnds[i] - rt.qaStarts[i]) : null;
+        const val = [tMs != null ? `Talk ${fmtDur(tMs)}` : '', qMs != null ? `Q&A ${fmtDur(qMs)}` : ''].filter(Boolean).join(' · ') || 'Done';
+        return `<div class="done-item"><span class="done-item-name">${esc(slot.name)}</span><span class="done-item-val">${val}</span></div>`;
+      }
+      const s = rt.starts[i];
+      const e = rt.ends[i] ?? (i === slots.length - 1 ? endMs : rt.starts[i + 1]);
+      const aMs = (s != null && e != null) ? Math.max(0, e - s) : null;
+      return `<div class="done-item"><span class="done-item-name">${esc(slot.name)}</span><span class="done-item-val">${aMs != null ? fmtDur(aMs) : `${slot.min}m`}</span></div>`;
+    }).join('');
+
     body = `
       <div class="done">
-        <div class="done-mark">✓</div>
-        <div class="done-text">${esc(cls.name)} — all activities complete</div>
-        ${segBarHTML(cls)}
-        ${rt.index >= 0 ? '<button id="btn-back" class="btn ghost" title="Back to the last activity">◂ Back</button>' : ''}
+        <div class="done-hero">
+          <div class="done-mark">${ICO.check}</div>
+          <div class="done-text">${esc(session.data.name)} Complete</div>
+          <div class="done-meta">
+            <span class="done-pill">${fmt12Date(new Date(startMs))} – ${fmt12Date(new Date(endMs))}</span>
+            <span class="done-pill">Total ${fmtDur(elapsedTotalMs)}</span>
+            ${driftPill}
+          </div>
+          ${slots.length ? `<div class="done-breakdown">${breakdownHTML}</div>` : ''}
+          <div class="done-actions">
+            ${rt.index >= 0 ? '<button id="btn-back" class="btn small ghost" title="Back to the last phase">◂ Back</button>' : ''}
+            <button id="btn-done-history" class="btn small">Run History</button>
+          </div>
+        </div>
+        ${segBarHTML(session, rt)}
       </div>`;
   } else if (rt.index === -1) {
     const nowMs = Date.now();
-    const dayLabel = relativeDayLabel(nextScheduledStart(cls, nowMs), nowMs);
+    const dayLabel = relativeDayLabel(nextScheduledStart(session, nowMs), nowMs);
     body = `
       <div class="pre">
         <div class="mini-label">Starts ${dayLabel}in</div>
-        <div class="big" id="pre-remaining">—</div>
-        ${segBarHTML(cls)}
-        ${acts.length ? `
-        <div class="act-foot">
-          <div class="foot-btns">
-            <button id="btn-start-now" class="btn primary cta-circle" title="Start now" aria-label="Start now">▸</button>
+        <div class="counter-trio">
+          <div class="trio-left"></div>
+          <div class="trio-mid">
+            <div class="big" id="pre-remaining">—</div>
           </div>
-        </div>` : '<p class="muted">This class has no activities yet — add some in Setup.</p>'}
+          <div class="trio-right">
+            <div class="rail-stack nav-stack">
+              <div class="rail-action">
+                <button id="btn-start-now" class="btn primary cta-circle" title="Start now (Space)" aria-label="Start now" ${slots.length ? '' : 'disabled'}>${ICO.forward}</button>
+                <span class="rail-cap">Start</span>
+              </div>
+              <div class="rail-action">
+                <button id="btn-back" class="btn back-circle" title="Back (←)" aria-label="Back to previous" disabled>${ICO.back}</button>
+                <span class="rail-cap">Back</span>
+              </div>
+              <div class="rail-action">
+                <button id="btn-pause" class="btn pause-circle" title="Pause timer (K)" aria-label="Pause" disabled>${ICO.pause}</button>
+                <span class="rail-cap">Pause</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        ${segBarHTML(session, rt)}
+        ${slots.length ? '' : '<p class="muted">No activities yet — tap <strong>✎ Plan</strong> above to add some.</p>'}
       </div>`;
   } else {
-    const next = acts[rt.index + 1];
-    const isLast = rt.index === acts.length - 1;
-    body = `
-      <div class="activity">
-        <div class="mini-label"></div>
-        <div class="counter-trio">
-          <div class="trio-mid">
-            <div class="big" id="act-remaining">—</div>
+    const slot = slots[rt.index];
+    if (slot.kind === 'presentation' && rt.phase === 'ready') {
+      body = renderIntroOrHandoffHTML(session, rt, slot);
+    } else {
+      const isPres = slot.kind === 'presentation';
+      const canBack = rt.index > 0 || (isPres && (rt.phase === 'qa' || (rt.phase === 'talk' && (slot.handoffPause || slot.isConference))));
+      const isPaused = rt.pausedAt != null;
+
+      let ctaTitle = 'Next Activity';
+      let ctaIcon = ICO.forward;
+      let ctaCap = 'Next';
+      if (isPres && rt.phase === 'talk') {
+        const hasQa = slot.qaMin > 0 || slot.rollUnusedToQa;
+        ctaTitle = hasQa ? 'Start Q&A' : (isLastSlot ? 'Finish' : 'Next Group');
+        ctaIcon = hasQa ? ICO.forward : (isLastSlot ? ICO.check : ICO.forward);
+        ctaCap = hasQa ? 'Q&A' : (isLastSlot ? 'Finish' : 'Next');
+      } else if (isLastSlot) {
+        ctaTitle = isConf ? 'Finish Conference' : 'Finish Class';
+        ctaIcon = ICO.check;
+        ctaCap = 'Finish';
+      } else {
+        ctaTitle = slots[rt.index + 1].kind === 'presentation' ? `Next: ${slots[rt.index + 1].name}` : 'Next Activity';
+        ctaCap = 'Next';
+      }
+
+      body = `
+        <div class="activity">
+          <div class="mini-label" id="active-mini-label"></div>
+          ${isPres && slot.title ? `<div class="speaker-subline" title="${esc(slot.title)}">${esc(slot.title)}</div>` : ''}
+          <div class="counter-trio">
+            <div class="trio-left">
+              <div class="rail-stack adjust-stack">
+                <button class="btn time-btn time-sub" data-adj="-60000" title="Subtract 1 min (Shift+1)" aria-label="Subtract 1 minute"><span class="time-icon time-icon-sub"></span><span class="time-n">1</span></button>
+                <button class="btn time-btn time-add" data-adj="60000" title="Add 1 min (1)" aria-label="Add 1 minute"><span class="time-icon time-icon-add"></span><span class="time-n">1</span></button>
+                <button class="btn time-btn time-add" data-adj="300000" title="Add 5 min (5, Shift+5 to subtract)" aria-label="Add 5 minutes"><span class="time-icon time-icon-add"></span><span class="time-n">5</span></button>
+              </div>
+            </div>
+            <div class="trio-mid">
+              <div class="big" id="act-remaining">—</div>
+            </div>
+            <div class="trio-right">
+              <div class="rail-stack nav-stack">
+                <div class="rail-action">
+                  <button id="btn-next" class="btn primary cta-circle" title="${esc(ctaTitle)}" aria-label="${esc(ctaTitle)}">${ctaIcon}</button>
+                  <span class="rail-cap">${ctaCap}</span>
+                </div>
+                <div class="rail-action">
+                  <button id="btn-back" class="btn back-circle" title="Back (←)" aria-label="Back to previous" ${canBack ? '' : 'disabled'}>${ICO.back}</button>
+                  <span class="rail-cap">Back</span>
+                </div>
+                <div class="rail-action">
+                  <button id="btn-pause" class="btn pause-circle ${isPaused ? 'is-paused' : ''}" title="${isPaused ? 'Resume timer (K)' : 'Pause timer (K)'}" aria-label="${isPaused ? 'Resume' : 'Pause'}">${isPaused ? ICO.playSm : ICO.pause}</button>
+                  <span class="rail-cap">${isPaused ? 'Resume' : 'Pause'}</span>
+                </div>
+              </div>
+            </div>
           </div>
-          ${isLast ? '' : `
-          <div class="class-time-small">
-            <div class="cts-label">Left in class</div>
-            <div class="cts-num" id="class-time-left">—</div>
-          </div>`}
-        </div>
-        ${segBarHTML(cls)}
-        <div class="act-foot">
-          <div class="adjust">
-            <button class="btn time-btn time-sub" data-adj="-60000" title="Take a minute off this activity (Shift+1)" aria-label="Take a minute off this activity"><span class="time-icon time-icon-sub"></span><span class="time-n">1</span></button>
-            <button class="btn time-btn time-add" data-adj="60000" title="Give this activity one more minute (1)" aria-label="Give this activity one more minute"><span class="time-icon time-icon-add"></span><span class="time-n">1</span></button>
-            <button class="btn time-btn time-add" data-adj="300000" title="Give this activity five more minutes (5, Shift+5 to subtract)" aria-label="Give this activity five more minutes"><span class="time-icon time-icon-add"></span><span class="time-n">5</span></button>
-          </div>
-          <div class="foot-btns">
-            ${rt.index > 0 ? '<button id="btn-back" class="btn ghost" title="Back to the previous activity">◂ Back</button>' : ''}
-            <button id="btn-next" class="btn primary cta-circle" title="${next ? 'Next Activity' : 'Finish Class'}" aria-label="${next ? 'Next Activity' : 'Finish Class'}">${next ? '▸' : '✓'}</button>
-          </div>
-        </div>
-      </div>`;
+          ${segBarHTML(session, rt)}
+        </div>`;
+    }
   }
 
-  stage.innerHTML = `<section class="card">${head}${body}</section>`;
+  stage.innerHTML = `<section class="card" id="stage-card">${head}${rosterHTML}${body}${renderQuickPlannerHTML(session)}</section>`;
 
-  $('#btn-next')?.addEventListener('click', nextActivity);
-  $('#btn-back')?.addEventListener('click', prevActivity);
-  $('#btn-start-now')?.addEventListener('click', startNow);
-  $('#btn-restart')?.addEventListener('click', restartClass);
+  // Wire stage events
+  $('#btn-quick-plan')?.addEventListener('click', () => {
+    plannerOpen = !plannerOpen;
+    if (plannerOpen && session.kind === 'class') {
+      const todayIso = isoDateKey();
+      plannerDateKey = (session.data.datedPlans && session.data.datedPlans[todayIso]) ? todayIso : 'default';
+    }
+    if (!plannerOpen) {
+      pasteBoxOpen = false;
+      flushPendingSync(false);
+    }
+    renderStage();
+  });
+  $('#btn-close-planner')?.addEventListener('click', () => {
+    plannerOpen = false;
+    pasteBoxOpen = false;
+    flushPendingSync(false);
+    renderStage();
+  });
+  $('#btn-next')?.addEventListener('click', nextStep);
+  $('#btn-pause')?.addEventListener('click', togglePause);
+  $('#btn-back')?.addEventListener('click', prevStep);
+  $('#btn-done-history')?.addEventListener('click', openHistory);
+  $('#btn-start-now')?.addEventListener('click', startSessionNow);
+  $('#btn-restart')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    restartSession();
+  });
+  $('#segbar')?.addEventListener('click', handleSegBarClick);
+  bindSegBarDrag();
+  $('#btn-start-talk-now')?.addEventListener('click', beginPresentationTalk);
+  $('#btn-cancel-grace')?.addEventListener('click', cancelGrace);
+  $('#btn-skip-slot')?.addEventListener('click', skipCurrentSlot);
+  $('#btn-edit-intro')?.addEventListener('click', () => {
+    inlineIntroEdit = !inlineIntroEdit;
+    renderStage();
+  });
+  $('#btn-timed-intro')?.addEventListener('click', startTimedIntro);
+  $('#btn-stop-timed-intro')?.addEventListener('click', stopTimedIntro);
+  $('#btn-voice-toggle')?.addEventListener('click', () => {
+    if (voiceActive) {
+      stopVoiceListening();
+      renderStage();
+    } else {
+      const cues = session.kind === 'conference' ? session.data.voiceCues : 'welcome, floor is yours, take it away';
+      startVoiceListening(cues);
+    }
+  });
+  $('#chk-inline-roll')?.addEventListener('change', (e) => {
+    if (session.kind === 'conference') session.data.rollUnusedToQa = e.target.checked;
+    else activePlanFor(session.data).presentations.rollUnusedToQa = e.target.checked;
+    refreshAfterConfigChange();
+  });
+
+  stage.querySelectorAll('[data-delay]').forEach((b) => {
+    b.addEventListener('click', () => triggerGraceStart(Number(b.dataset.delay), `${b.dataset.delay}s walk-away delay`));
+  });
   stage.querySelectorAll('[data-adj]').forEach((b) => {
     b.addEventListener('click', () => adjustCurrent(Number(b.dataset.adj)));
   });
-  updateDynamic();
-}
+  stage.querySelectorAll('[data-jump-speaker]').forEach((b) => {
+    b.addEventListener('click', () => jumpToSpeaker(Number(b.dataset.jumpSpeaker)));
+  });
 
-/* ================= Timer actions ================= */
+  // Inline Intro Note editors
+  const saveInlineIntro = () => {
+    const slot = slots[rt.index];
+    if (!slot || slot.kind !== 'presentation') return;
+    const item = session.kind === 'conference'
+      ? session.data.speakers.find((s) => s.id === slot.id)
+      : activePlanFor(session.data).presentations.groups.find((g) => g.id === slot.id);
+    if (!item) return;
+    const nameIn = $('#inline-spk-name');
+    const titleIn = $('#inline-spk-title');
+    const notesIn = $('#inline-spk-notes');
+    if (nameIn) item.name = nameIn.value.trim() || item.name;
+    if (titleIn) item.title = titleIn.value.trim();
+    if (notesIn) item.notes = notesIn.value;
+    markConfigChanged();
+  };
+  $('#inline-spk-name')?.addEventListener('change', () => { saveInlineIntro(); renderStage(); });
+  $('#inline-spk-title')?.addEventListener('change', saveInlineIntro);
+  $('#inline-spk-notes')?.addEventListener('input', saveInlineIntro);
 
-function startNow() {
-  const cls = currentClass();
-  if (!cls) return;
-  const rt = rtFor(cls.id);
-  if (setFor(cls).activities.length) {
-    rt.index = 0;
-    rt.startedAt = Date.now();
-    rt.starts[0] = rt.startedAt;
-    delete rt.adjusts[0];
-    beeped.delete(cls.id + ':0');
-  } else {
-    rt.done = true;
+  // Wire Quick Planner events
+  const plannerEl = $('#planner-drawer');
+  if (plannerEl) {
+    plannerEl.addEventListener('click', handlePlannerClick);
+    plannerEl.addEventListener('change', handlePlannerChange);
+    const synInput = $('#quick-syntax-input');
+    if (synInput) {
+      synInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          applyQuickSyntax(synInput.value);
+        }
+      });
+    }
   }
-  saveRuntime();
-  renderChips(); // the chip's live dot should appear the instant this happens
-  renderStage();
+
+  updateDynamic();
+  broadcastDisplayState(true);
 }
 
-function nextActivity() {
-  const cls = currentClass();
-  if (!cls) return;
-  const rt = rtFor(cls.id);
-  const acts = setFor(cls).activities;
-  if (rt.done) return;
-  if (rt.index === -1) {
-    startNow();
+/* ================= Drag-to-Resize Dividers on Progress Bar ================= */
+
+let segBarDragging = false;
+
+function bindSegBarDrag() {
+  const bar = $('#segbar');
+  if (!bar) return;
+  const handles = bar.querySelectorAll('.seg-handle[data-handle]');
+  if (!handles.length) return;
+
+  handles.forEach((handle) => {
+    handle.addEventListener('pointerdown', (e) => {
+      const session = currentSession();
+      if (!session || session.kind !== 'class') return;
+      const plan = getEditablePlan(session.data, { mutate: true });
+      if (plan.mode !== 'regular') return;
+
+      const idx = Number(handle.dataset.handle);
+      const acts = plan.activities;
+      const leftAct = acts[idx];
+      const rightAct = acts[idx + 1];
+      if (!leftAct || !rightAct) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      segBarDragging = true;
+      bar.classList.add('is-dragging');
+      handle.classList.add('dragging');
+      handle.setPointerCapture(e.pointerId);
+
+      const barRect = bar.getBoundingClientRect();
+      const barWidth = Math.max(1, barRect.width);
+      const totalMin = Math.max(1, sessionDurationMin(session));
+      const startX = e.clientX;
+      const startLeftMin = leftAct.min;
+      const startRightMin = rightAct.min;
+      const otherFixedMin = acts.reduce((s, a, i) => (i === idx || i === idx + 1 || a.fill ? s : s + a.min), 0);
+
+      const onMove = (ev) => {
+        const deltaMin = Math.round(((ev.clientX - startX) / barWidth) * totalMin);
+        if (leftAct.fill && !rightAct.fill) {
+          const maxRight = Math.max(1, totalMin - otherFixedMin - 1);
+          rightAct.min = Math.max(1, Math.min(maxRight, startRightMin - deltaMin));
+        } else if (!leftAct.fill && rightAct.fill) {
+          const maxLeft = Math.max(1, totalMin - otherFixedMin - 1);
+          leftAct.min = Math.max(1, Math.min(maxLeft, startLeftMin + deltaMin));
+        } else {
+          const combined = startLeftMin + startRightMin;
+          const nextLeft = Math.max(1, Math.min(combined - 1, startLeftMin + deltaMin));
+          leftAct.min = nextLeft;
+          rightAct.min = Math.max(1, combined - nextLeft);
+        }
+        updateDynamic();
+      };
+
+      const onUp = () => {
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onUp);
+        bar.classList.remove('is-dragging');
+        handle.classList.remove('dragging');
+        setTimeout(() => { segBarDragging = false; }, 40);
+        refreshAfterConfigChange();
+      };
+
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onUp);
+    });
+  });
+}
+
+/* ================= Quick Planner Interactions ================= */
+
+function applyQuickSyntax(raw) {
+  const session = currentSession();
+  if (!session || session.kind !== 'class') return;
+  const text = (raw || '').trim();
+  if (!text) return;
+
+  const parts = text.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+  const parsed = [];
+  let hasFill = false;
+  for (const part of parts) {
+    const isFill = /(?:\*|\brest|\bfill)$/i.test(part);
+    const numMatch = part.match(/(\d+)\s*(?:m|min|mins|minutes)?$/i);
+    if (isFill) {
+      const name = part.replace(/(?:\*|\brest|\bfill)$/i, '').trim() || 'Activity';
+      parsed.push({ id: uid(), name, min: 1, fill: !hasFill });
+      hasFill = true;
+    } else if (numMatch) {
+      const name = part.slice(0, numMatch.index).trim() || 'Activity';
+      parsed.push({ id: uid(), name, min: Math.max(1, Number(numMatch[1])), fill: false });
+    } else {
+      parsed.push({ id: uid(), name: part, min: 1, fill: !hasFill });
+      hasFill = true;
+    }
+  }
+  if (!parsed.length) return;
+  const plan = getEditablePlan(session.data, { mutate: true });
+  plan.mode = 'regular';
+  plan.activities = parsed;
+  refreshAfterConfigChange();
+}
+
+function handlePlannerClick(e) {
+  const session = currentSession();
+  if (!session) return;
+
+  const applyCheck = e.target.closest('[data-apply-id]');
+  if (applyCheck) {
+    const id = applyCheck.dataset.applyId;
+    if (applyCheck.checked) selectedApplyTargets.add(id);
+    else selectedApplyTargets.delete(id);
     return;
   }
-  if (rt.index < acts.length - 1) {
-    rt.index += 1;
-    rt.startedAt = Date.now();
-    rt.starts[rt.index] = rt.startedAt;
-    delete rt.adjusts[rt.index]; // fresh run of this slot
-    beeped.delete(cls.id + ':' + rt.index);
-  } else {
-    rt.done = true;
-    rt.finishedAt = Date.now();
-    recordHistoryIfComplete(cls, rt);
-  }
-  saveRuntime();
-  renderChips(); // dot disappears once done
-  renderStage();
-}
 
-function prevActivity() {
-  const cls = currentClass();
-  if (!cls) return;
-  const rt = rtFor(cls.id);
-  if (rt.done && rt.index >= 0) {
-    rt.done = false;
-    rt.finishedAt = null;
-  } else if (rt.index > 0) {
-    rt.index -= 1;
+  const btn = e.target.closest('[data-paction]');
+  if (!btn) return;
+  const action = btn.dataset.paction;
+
+  if (action === 'open-sync') {
+    openSettings({ focusSync: true });
+    return;
+  }
+  if (action === 'sync-now') {
+    forcePushNow();
+    return;
+  }
+
+  if (session.kind === 'conference') {
+    const conf = session.data;
+    const spEl = btn.closest('[data-sp]');
+    const spId = spEl && spEl.dataset.sp;
+    if (action === 'add-sp') {
+      conf.speakers.push({ id: uid(), name: `Presenter ${conf.speakers.length + 1}`, title: '', notes: '' });
+    } else if (action === 'del-sp' && spId && conf.speakers.length > 1) {
+      conf.speakers = conf.speakers.filter((s) => s.id !== spId);
+    } else if ((action === 'sp-up' || action === 'sp-down') && spId) {
+      const i = conf.speakers.findIndex((s) => s.id === spId);
+      const j = action === 'sp-up' ? i - 1 : i + 1;
+      if (i >= 0 && j >= 0 && j < conf.speakers.length) {
+        [conf.speakers[i], conf.speakers[j]] = [conf.speakers[j], conf.speakers[i]];
+      }
+    } else return;
+    refreshAfterConfigChange();
+    return;
+  }
+
+  const cls = session.data;
+
+  // Date selector actions (non-mutating view switches or clearing an override)
+  if (action === 'set-plan-date') {
+    plannerDateKey = btn.dataset.date || 'default';
+    pasteBoxOpen = false;
+    renderStage();
+    return;
+  }
+  if (action === 'clear-plan-date') {
+    if (plannerDateKey !== 'default' && cls.datedPlans && cls.datedPlans[plannerDateKey]) {
+      delete cls.datedPlans[plannerDateKey];
+      showToast(`Cleared custom plan for ${fmtShortISODate(plannerDateKey)}`);
+      refreshAfterConfigChange();
+    }
+    return;
+  }
+  if (action === 'toggle-groups-edit') {
+    plannerGroupsExpanded = !plannerGroupsExpanded;
+    renderStage();
+    return;
+  }
+  if (action === 'toggle-paste') {
+    pasteBoxOpen = !pasteBoxOpen;
+    renderStage();
+    if (pasteBoxOpen) setTimeout(() => $('#paste-groups-input')?.focus(), 50);
+    return;
+  }
+
+  const plan = getEditablePlan(cls, { mutate: true });
+  const actEl = btn.closest('[data-act]');
+  const actId = actEl && actEl.dataset.act;
+
+  if (action === 'set-mode') {
+    const nextMode = btn.dataset.mode === 'presentations' ? 'presentations' : 'regular';
+    if (plan.mode !== nextMode) {
+      plan.mode = nextMode;
+      // Reset today's runtime if editing the active plan for today
+      if (plannerDateKey === 'default' || plannerDateKey === isoDateKey()) {
+        const rt = rtFor(cls.id);
+        if (rt.index >= 0) {
+          runtime.byClass[cls.id] = { index: -1, phase: 'run', startedAt: null, sessionStartedAt: null, pausedAt: null, done: false, finishedAt: null, starts: {}, talkStarts: {}, talkEnds: {}, qaStarts: {}, qaEnds: {}, ends: {}, skipped: {}, adjusts: {} };
+        }
+      }
+    }
+  } else if (action === 'parse-syntax') {
+    const synInput = $('#quick-syntax-input');
+    if (synInput) applyQuickSyntax(synInput.value);
+    return;
+  } else if (action === 'load-recent') {
+    const { recentPlans } = computeHistorySuggestions(cls);
+    const rp = recentPlans[Number(btn.dataset.idx)];
+    if (!rp) return;
+    plan.activities = rp.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: a.fill }));
+  } else if (action === 'quick-add') {
+    const isFill = btn.dataset.fill === '1';
+    const item = { id: uid(), name: btn.dataset.name || 'Activity', min: Math.max(1, Number(btn.dataset.min) || 5), fill: isFill };
+    if (isFill) {
+      plan.activities.forEach((a) => { a.fill = false; });
+      plan.activities.push(item);
+    } else {
+      const fillIdx = plan.activities.findIndex((a) => a.fill);
+      if (fillIdx >= 0) plan.activities.splice(fillIdx, 0, item);
+      else plan.activities.push(item);
+    }
+  } else if (action === 'load-template') {
+    const tpl = config.activitySets.find((s) => s.id === btn.dataset.tid);
+    if (!tpl) return;
+    plan.activities = tpl.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: !!a.fill }));
+  } else if (action === 'add-act') {
+    const item = { id: uid(), name: 'New activity', min: 10, fill: false };
+    const fillIdx = plan.activities.findIndex((a) => a.fill);
+    if (fillIdx >= 0) plan.activities.splice(fillIdx, 0, item);
+    else plan.activities.push(item);
+  } else if (action === 'del-act' && actId && plan.activities.length > 1) {
+    plan.activities = plan.activities.filter((a) => a.id !== actId);
+  } else if (action === 'toggle-fill' && actId) {
+    const target = plan.activities.find((a) => a.id === actId);
+    if (!target) return;
+    const nextVal = !target.fill;
+    plan.activities.forEach((a) => { a.fill = false; });
+    target.fill = nextVal;
+  } else if ((action === 'act-up' || action === 'act-down') && actId) {
+    const i = plan.activities.findIndex((a) => a.id === actId);
+    const j = action === 'act-up' ? i - 1 : i + 1;
+    if (i >= 0 && j >= 0 && j < plan.activities.length) {
+      [plan.activities[i], plan.activities[j]] = [plan.activities[j], plan.activities[i]];
+    }
+  } else if (action === 'save-template') {
+    const name = prompt('Template name:', `${cls.name} plan`);
+    if (!name || !name.trim()) return;
+    config.activitySets.push({
+      id: uid(),
+      name: name.trim(),
+      activities: plan.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: !!a.fill })),
+    });
+  } else if (action === 'autofit-pres') {
+    const p = plan.presentations;
+    const avail = Math.max(p.groups.length, sessionDurationMin(session) - (p.announceMin || 0));
+    const perGroup = Math.max(1, Math.floor(avail / p.groups.length));
+    p.talkMin = Math.max(1, perGroup - p.qaMin);
+    if (p.talkMin + p.qaMin > perGroup) p.qaMin = Math.max(0, perGroup - p.talkMin);
+  } else if (action === 'shuffle-groups') {
+    const groups = plan.presentations.groups;
+    for (let i = groups.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [groups[i], groups[j]] = [groups[j], groups[i]];
+    }
+    showToast('Shuffled presentation order');
+  } else if (action === 'apply-paste') {
+    const ta = $('#paste-groups-input');
+    const lines = (ta ? ta.value : '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (!lines.length) return;
+    const oldByName = new Map(plan.presentations.groups.map((g) => [g.name.trim().toLowerCase(), g]));
+    plan.presentations.groups = lines.slice(0, 15).map((line) => {
+      const sep = line.split(/\s+[—–-]\s+|\s*\|\s*|\t+/);
+      const name = (sep[0] || line).trim();
+      const title = sep.slice(1).join(' — ').trim();
+      const prev = oldByName.get(name.toLowerCase());
+      return { id: uid(), name, title: title || (prev ? prev.title : ''), notes: prev ? prev.notes : '' };
+    });
+    pasteBoxOpen = false;
+    plannerGroupsExpanded = true;
+    showToast(`Loaded ${plan.presentations.groups.length} groups`);
+  } else if (action === 'grp-up' || action === 'grp-down' || action === 'del-grp') {
+    const grpEl = btn.closest('[data-grp]');
+    const grpId = grpEl && grpEl.dataset.grp;
+    const groups = plan.presentations.groups;
+    const i = groups.findIndex((g) => g.id === grpId);
+    if (i < 0) return;
+    if (action === 'del-grp' && groups.length > 1) {
+      groups.splice(i, 1);
+    } else if (action === 'grp-up' && i > 0) {
+      [groups[i - 1], groups[i]] = [groups[i], groups[i - 1]];
+    } else if (action === 'grp-down' && i < groups.length - 1) {
+      [groups[i], groups[i + 1]] = [groups[i + 1], groups[i]];
+    } else return;
+  } else if (action === 'apply-selected') {
+    if (!selectedApplyTargets.size) {
+      alert('Check one or more classes first.');
+      return;
+    }
+    const appliedCount = selectedApplyTargets.size;
+    selectedApplyTargets.forEach((cid) => {
+      const target = config.classes.find((c) => c.id === cid);
+      if (!target) return;
+      if (plannerDateKey !== 'default') {
+        if (!target.datedPlans) target.datedPlans = {};
+        target.datedPlans[plannerDateKey] = clonePlanObj(plan);
+      } else {
+        target.plan = clonePlanObj(plan);
+      }
+    });
+    selectedApplyTargets.clear();
+    refreshAfterConfigChange();
+    const applyBtn = $('[data-paction="apply-selected"]');
+    if (applyBtn) {
+      applyBtn.textContent = `✓ Applied to ${appliedCount} class${appliedCount === 1 ? '' : 'es'}`;
+      setTimeout(() => { if (applyBtn) applyBtn.textContent = 'Apply to selected'; }, 1800);
+    }
+    return;
   } else {
     return;
   }
-  // Restore the activity's original clock so its countdown resumes as if
-  // the accidental advance never happened.
-  rt.startedAt = rt.starts[rt.index] ?? Date.now();
-  saveRuntime();
-  renderChips(); // dot reappears if this un-did a "finish class"
-  renderStage();
+
+  refreshAfterConfigChange();
 }
 
-function adjustCurrent(ms) {
-  const cls = currentClass();
-  if (!cls) return;
-  const rt = rtFor(cls.id);
-  if (rt.index < 0 || rt.done) return;
+function handlePlannerChange(e) {
+  const input = e.target.closest('[data-pfield]');
+  if (!input) return;
+  const session = currentSession();
+  if (!session) return;
+  const field = input.dataset.pfield;
 
-  // Clamp the *stored* adjust the same way the displayed duration is
-  // clamped, not just at display time. Otherwise a keyboard shortcut (which
-  // isn't gated by the +buttons' disabled state) can bank an adjust far
-  // past what's usable, and a later -press would appear to do nothing
-  // because it's merely eating into that banked, already-clamped surplus.
-  const acts = setFor(cls).activities;
-  const tail = acts.slice(rt.index).map((x) => (x.min || 0) * 60000);
-  const budget = actualClassEndMs(cls, rt) - rt.startedAt;
-  const base = cascadeDurations(tail, budget)[0] || 0;
-  const current = rt.adjusts[rt.index] || 0;
-  rt.adjusts[rt.index] = Math.max(-base, Math.min(budget - base, current + ms));
+  if (field === 'pick-plan-date') {
+    plannerDateKey = input.value && /^\d{4}-\d{2}-\d{2}$/.test(input.value) ? input.value : 'default';
+    renderStage();
+    return;
+  }
 
-  if (ms > 0) beeped.delete(cls.id + ':' + rt.index); // may chime again at the new end
-  saveRuntime();
-  updateDynamic();
+  if (session.kind === 'conference') {
+    const conf = session.data;
+    const spEl = input.closest('[data-sp]');
+    const sp = spEl && conf.speakers.find((s) => s.id === spEl.dataset.sp);
+    if (field === 'conf-talk') conf.talkMin = Math.max(1, Math.round(Number(input.value) || 1));
+    else if (field === 'conf-qa') conf.qaMin = Math.max(0, Math.round(Number(input.value) || 0));
+    else if (field === 'conf-talk-warn') conf.talkWarnMin = Math.max(0, Math.round(Number(input.value) || 0));
+    else if (field === 'conf-qa-warn') conf.qaWarnSec = Math.max(0, Math.round(Number(input.value) || 0));
+    else if (field === 'conf-start') conf.start = input.value || '';
+    else if (field === 'conf-intro-sec') conf.introTimedSec = Math.max(15, Math.round(Number(input.value) || 90));
+    else if (field === 'conf-cues') conf.voiceCues = input.value;
+    else if (field === 'conf-handoff') conf.handoffPause = input.checked;
+    else if (field === 'conf-roll') conf.rollUnusedToQa = input.checked;
+    else if (field === 'sp-name' && sp) sp.name = input.value.trim() || 'Presenter';
+    else if (field === 'sp-title' && sp) sp.title = input.value.trim();
+    else if (field === 'sp-notes' && sp) sp.notes = input.value;
+    else return;
+    refreshAfterConfigChange();
+    return;
+  }
+
+  const cls = session.data;
+  const plan = getEditablePlan(cls, { mutate: true });
+  const actEl = input.closest('[data-act]');
+  const act = actEl && plan.activities.find((a) => a.id === actEl.dataset.act);
+  const p = plan.presentations;
+  const grpEl = input.closest('[data-grp]');
+  const grp = grpEl && p.groups.find((g) => g.id === grpEl.dataset.grp);
+
+  if (field === 'act-name' && act) act.name = input.value.trim() || 'Activity';
+  else if (field === 'act-min' && act) act.min = Math.max(1, Math.round(Number(input.value) || 1));
+  else if (field === 'p-ann') p.announceMin = Math.max(0, Math.round(Number(input.value) || 0));
+  else if (field === 'p-count') {
+    const count = Math.max(1, Math.min(15, Math.round(Number(input.value) || 1)));
+    while (p.groups.length < count) {
+      p.groups.push({ id: uid(), name: `Group ${p.groups.length + 1}`, title: '', notes: '' });
+    }
+    if (p.groups.length > count) p.groups.length = count;
+  } else if (field === 'p-talk') p.talkMin = Math.max(1, Math.round(Number(input.value) || 1));
+  else if (field === 'p-qa') p.qaMin = Math.max(0, Math.round(Number(input.value) || 0));
+  else if (field === 'p-talk-warn') p.talkWarnMin = Math.max(0, Math.round(Number(input.value) || 0));
+  else if (field === 'p-qa-warn') p.qaWarnSec = Math.max(0, Math.round(Number(input.value) || 0));
+  else if (field === 'p-handoff') p.handoffPause = input.checked;
+  else if (field === 'p-roll') p.rollUnusedToQa = input.checked;
+  else if (field === 'p-buffer') p.showBuffer = input.checked;
+  else if (field === 'grp-name' && grp) grp.name = input.value.trim() || 'Group';
+  else if (field === 'grp-title' && grp) grp.title = input.value.trim();
+  else if (field === 'grp-notes' && grp) grp.notes = input.value;
+  else return;
+
+  refreshAfterConfigChange();
 }
 
-function restartClass() {
-  const cls = currentClass();
-  if (!cls) return;
-  const rt = rtFor(cls.id);
-  if (rt.index === -1 && !rt.done) return; // nothing to restart before the class begins
-  if (!confirm(`Restart "${cls.name}" from the beginning?`)) return;
-  runtime.byClass[cls.id] = { index: -1, startedAt: null, done: false, starts: {}, adjusts: {} };
+/* ================= Timer Actions ================= */
+
+function clearPhaseBeeps(sessionId, i) {
   for (const key of [...beeped]) {
-    if (key.startsWith(cls.id + ':')) beeped.delete(key);
+    if (key.includes(`:${sessionId}:${i}:`) || key.startsWith(`${sessionId}:${i}`)) {
+      beeped.delete(key);
+    }
   }
-  saveRuntime();
-  renderChips(); // dot disappears
-  renderStage();
 }
 
-/* ================= Tick loop ================= */
-
-function tick() {
-  // Date rollover (tab left open overnight).
-  if (runtime.date !== todayKey()) {
-    runtime = { date: todayKey(), selected: runtime.selected, byClass: {} };
-    beeped.clear();
+function startSessionNow() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  const slots = sessionSlots(session);
+  if (!slots.length) {
+    rt.done = true;
     saveRuntime();
     renderChips();
     renderStage();
     return;
   }
 
-  const cls = currentClass();
-  if (cls) {
-    const rt = rtFor(cls.id);
-    // Auto-start while the wall clock is inside the class window, on a day
-    // this class actually meets. A class whose window already passed (or
-    // that doesn't meet today at all) stays pending and counts down to its
-    // next scheduled occurrence.
-    const startMs = +startDate(cls);
-    if (rt.index === -1 && !rt.done && classMeetsOn(cls, new Date())
-      && Date.now() >= startMs && Date.now() < classEndMs(cls)) {
-      const acts = setFor(cls).activities;
-      if (acts.length) {
-        rt.index = 0;
-        rt.startedAt = startMs; // anchored to the schedule, even if the page opened late
-        rt.starts[0] = startMs;
+  const now = Date.now();
+  rt.index = 0;
+  rt.done = false;
+  rt.sessionStartedAt = now;
+  clearPhaseBeeps(session.id, 0);
+
+  const first = slots[0];
+  if (first.kind === 'activity') {
+    rt.phase = 'run';
+    rt.startedAt = now;
+    rt.starts[0] = now;
+    delete rt.adjusts[adjKey(0, 'run')];
+  } else if (first.isConference || first.handoffPause) {
+    rt.phase = 'ready';
+    rt.startedAt = null;
+  } else {
+    rt.phase = 'talk';
+    rt.startedAt = now;
+    rt.talkStarts[0] = now;
+  }
+
+  saveRuntime();
+  renderChips();
+  renderStage();
+}
+
+function beginPresentationTalk() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  const slots = sessionSlots(session);
+  const slot = slots[rt.index];
+  if (!slot || slot.kind !== 'presentation') return;
+
+  stopVoiceListening();
+  inlineIntroEdit = false;
+  const now = Date.now();
+  if (rt.sessionStartedAt == null) rt.sessionStartedAt = now;
+  rt.phase = 'talk';
+  rt.startedAt = now;
+  rt.talkStarts[rt.index] = now;
+  rt.introStartedAt = null;
+  rt.introDurMs = 0;
+  rt.graceEndAt = null;
+  rt.graceReason = '';
+  delete rt.adjusts[adjKey(rt.index, 'talk')];
+  delete rt.adjusts[adjKey(rt.index, 'qa')];
+  clearPhaseBeeps(session.id, rt.index);
+
+  saveRuntime();
+  renderChips();
+  renderStage();
+}
+
+function triggerGraceStart(seconds, reason) {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  stopVoiceListening();
+  rt.introStartedAt = null;
+  rt.graceEndAt = Date.now() + seconds * 1000;
+  rt.graceReason = reason || `${seconds}s delay`;
+  saveRuntime();
+  renderStage();
+}
+
+function cancelGrace() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  rt.graceEndAt = null;
+  rt.graceReason = '';
+  saveRuntime();
+  renderStage();
+}
+
+function startTimedIntro() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  const sec = session.kind === 'conference' ? session.data.introTimedSec : 60;
+  rt.introStartedAt = Date.now();
+  rt.introDurMs = sec * 1000;
+  saveRuntime();
+  renderStage();
+}
+
+function stopTimedIntro() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  rt.introStartedAt = null;
+  rt.introDurMs = 0;
+  saveRuntime();
+  renderStage();
+}
+
+function resolvePauseIfActive(session, rt, now = Date.now()) {
+  if (rt.pausedAt == null) return 0;
+  const delta = Math.max(0, now - rt.pausedAt);
+  const slots = sessionSlots(session);
+  const slot = slots[rt.index];
+  if (rt.startedAt != null) rt.startedAt += delta;
+  if (slot) {
+    if (slot.kind === 'activity' && rt.starts[rt.index] != null) rt.starts[rt.index] += delta;
+    else if (rt.phase === 'talk' && rt.talkStarts[rt.index] != null) rt.talkStarts[rt.index] += delta;
+    else if (rt.phase === 'qa' && rt.qaStarts[rt.index] != null) rt.qaStarts[rt.index] += delta;
+  }
+  rt.pausedAt = null;
+  return delta;
+}
+
+function togglePause() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  if (rt.index < 0 || rt.done || rt.phase === 'ready') return;
+  if (rt.pausedAt != null) {
+    resolvePauseIfActive(session, rt, Date.now());
+  } else {
+    rt.pausedAt = Date.now();
+  }
+  saveRuntime();
+  renderStage();
+}
+
+function handleSegBarClick(e) {
+  if (segBarDragging || e.target.closest('.seg-handle')) return;
+  const session = currentSession();
+  if (!session) return;
+  const slots = sessionSlots(session);
+  if (!slots.length) return;
+  if (e.target.closest('.seg-buffer')) return;
+
+  const subEl = e.target.closest('.seg-sub[data-sub]');
+  const compEl = e.target.closest('.seg-compound[data-ci]');
+  const segEl = e.target.closest('.seg[data-i]');
+  const targetIdx = compEl ? Number(compEl.dataset.ci) : (segEl ? Number(segEl.dataset.i) : -1);
+  if (targetIdx < 0 || targetIdx >= slots.length) return;
+
+  const rt = rtFor(session.id);
+  // Clicking Talk/Q&A sub-segment inside the currently running presentation toggles Talk <-> Q&A
+  if (subEl && !rt.done && targetIdx === rt.index) {
+    const sub = subEl.dataset.sub;
+    if (sub === 'qa' && rt.phase === 'talk') { nextStep(); return; }
+    if (sub === 'talk' && rt.phase === 'qa') { prevStep(); return; }
+    if (rt.phase === 'ready') { beginPresentationTalk(); return; }
+    return;
+  }
+  if (!rt.done && targetIdx === rt.index) return;
+
+  jumpToSlot(targetIdx);
+}
+
+function jumpToSlot(targetIdx) {
+  const session = currentSession();
+  if (!session) return;
+  const slots = sessionSlots(session);
+  if (targetIdx < 0 || targetIdx >= slots.length) return;
+  const rt = rtFor(session.id);
+  const now = Date.now();
+
+  resolvePauseIfActive(session, rt, now);
+  stopVoiceListening();
+
+  // Close out the currently active slot's elapsed time cleanly if jumping mid-run
+  if (!rt.done && rt.index >= 0 && rt.index < slots.length && rt.index !== targetIdx) {
+    const cur = slots[rt.index];
+    if (cur.kind === 'activity') rt.ends[rt.index] = now;
+    else if (rt.phase === 'talk') rt.talkEnds[rt.index] = now;
+    else if (rt.phase === 'qa') rt.qaEnds[rt.index] = now;
+  }
+
+  if (rt.sessionStartedAt == null) rt.sessionStartedAt = now;
+  delete rt.skipped[targetIdx];
+  rt.done = false;
+  rt.finishedAt = null;
+  rt.pausedAt = null;
+  advanceToSlot(session, rt, targetIdx, now);
+
+  saveRuntime();
+  renderChips();
+  renderStage();
+  showToast(`Jumped to ${slots[targetIdx].name}`);
+}
+
+function advanceToSlot(session, rt, nextIndex, now) {
+  const slots = sessionSlots(session);
+  if (nextIndex >= slots.length) {
+    rt.done = true;
+    rt.finishedAt = now;
+    rt.graceEndAt = null;
+    rt.introStartedAt = null;
+    stopVoiceListening();
+    recordHistoryIfComplete(session, rt);
+    return;
+  }
+
+  rt.index = nextIndex;
+  rt.done = false;
+  rt.graceEndAt = null;
+  rt.introStartedAt = null;
+  clearPhaseBeeps(session.id, nextIndex);
+
+  const slot = slots[nextIndex];
+  if (slot.kind === 'activity') {
+    rt.phase = 'run';
+    rt.startedAt = now;
+    rt.starts[nextIndex] = now;
+    delete rt.adjusts[adjKey(nextIndex, 'run')];
+  } else if (slot.handoffPause || slot.isConference || (slot.notes && slot.notes.trim())) {
+    rt.phase = 'ready';
+    rt.startedAt = null;
+  } else {
+    rt.phase = 'talk';
+    rt.startedAt = now;
+    rt.talkStarts[nextIndex] = now;
+  }
+}
+
+function nextStep() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  const slots = sessionSlots(session);
+  if (rt.done) return;
+  if (rt.index === -1) {
+    startSessionNow();
+    return;
+  }
+
+  const slot = slots[rt.index];
+  if (!slot) return;
+  const now = Date.now();
+  resolvePauseIfActive(session, rt, now);
+
+  if (slot.kind === 'activity') {
+    rt.ends[rt.index] = now;
+    advanceToSlot(session, rt, rt.index + 1, now);
+  } else if (rt.phase === 'ready') {
+    beginPresentationTalk();
+    return;
+  } else if (rt.phase === 'talk') {
+    rt.talkEnds[rt.index] = now;
+    const hasQa = slot.qaMin > 0 || slot.rollUnusedToQa;
+    if (hasQa) {
+      rt.phase = 'qa';
+      rt.startedAt = now;
+      rt.qaStarts[rt.index] = now;
+      delete rt.adjusts[adjKey(rt.index, 'qa')];
+    } else {
+      advanceToSlot(session, rt, rt.index + 1, now);
+    }
+  } else if (rt.phase === 'qa') {
+    rt.qaEnds[rt.index] = now;
+    advanceToSlot(session, rt, rt.index + 1, now);
+  }
+
+  saveRuntime();
+  renderChips();
+  renderStage();
+}
+
+function skipCurrentSlot() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  if (rt.index < 0 || rt.done) return;
+  resolvePauseIfActive(session, rt, Date.now());
+  stopVoiceListening();
+  rt.skipped[rt.index] = true;
+  advanceToSlot(session, rt, rt.index + 1, Date.now());
+  saveRuntime();
+  renderChips();
+  renderStage();
+}
+
+function jumpToSpeaker(idx) {
+  const session = currentSession();
+  if (!session) return;
+  const slots = sessionSlots(session);
+  if (idx < 0 || idx >= slots.length) return;
+  const rt = rtFor(session.id);
+  stopVoiceListening();
+  rt.done = false;
+  rt.index = idx;
+  rt.phase = 'ready';
+  rt.startedAt = null;
+  rt.graceEndAt = null;
+  rt.introStartedAt = null;
+  delete rt.skipped[idx];
+  saveRuntime();
+  renderChips();
+  renderStage();
+}
+
+function prevStep() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  const slots = sessionSlots(session);
+  resolvePauseIfActive(session, rt, Date.now());
+  stopVoiceListening();
+  rt.graceEndAt = null;
+  rt.introStartedAt = null;
+
+  if (rt.done && rt.index >= 0) {
+    rt.done = false;
+    rt.finishedAt = null;
+    const last = slots[rt.index];
+    if (last && last.kind === 'presentation') {
+      if (rt.qaStarts[rt.index] != null) {
+        rt.phase = 'qa';
+        rt.startedAt = rt.qaStarts[rt.index];
+      } else if (rt.talkStarts[rt.index] != null) {
+        rt.phase = 'talk';
+        rt.startedAt = rt.talkStarts[rt.index];
       } else {
-        rt.done = true;
+        rt.phase = 'ready';
+        rt.startedAt = null;
       }
-      saveRuntime();
-      renderChips(); // the chip's live dot should appear the instant this happens
-      renderStage();
+    } else {
+      rt.phase = 'run';
+      rt.startedAt = rt.starts[rt.index] ?? Date.now();
+    }
+  } else if (rt.index >= 0) {
+    const slot = slots[rt.index];
+    if (slot && slot.kind === 'presentation' && rt.phase === 'qa') {
+      rt.phase = 'talk';
+      rt.startedAt = rt.talkStarts[rt.index] ?? Date.now();
+      delete rt.talkEnds[rt.index];
+    } else if (slot && slot.kind === 'presentation' && rt.phase === 'talk' && (slot.handoffPause || slot.isConference)) {
+      rt.phase = 'ready';
+      rt.startedAt = null;
+    } else if (rt.index > 0) {
+      rt.index -= 1;
+      delete rt.skipped[rt.index];
+      const prev = slots[rt.index];
+      if (prev.kind === 'presentation') {
+        if (rt.qaStarts[rt.index] != null) {
+          rt.phase = 'qa';
+          rt.startedAt = rt.qaStarts[rt.index];
+          delete rt.qaEnds[rt.index];
+        } else if (rt.talkStarts[rt.index] != null) {
+          rt.phase = 'talk';
+          rt.startedAt = rt.talkStarts[rt.index];
+        } else {
+          rt.phase = 'ready';
+          rt.startedAt = null;
+        }
+      } else {
+        rt.phase = 'run';
+        rt.startedAt = rt.starts[rt.index] ?? Date.now();
+      }
+    } else {
       return;
     }
+  } else {
+    return;
   }
+
+  saveRuntime();
+  renderChips();
+  renderStage();
+}
+
+function adjustCurrent(ms) {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  if (rt.index < 0 || rt.done || rt.phase === 'ready') return;
+  const now = rt.pausedAt ?? Date.now();
+
+  const slots = sessionSlots(session);
+  const slot = slots[rt.index];
+  if (!slot) return;
+
+  if (slot.kind === 'activity' && session.kind === 'class' && activePlanFor(session.data).mode === 'regular') {
+    const tailSlots = slots.slice(rt.index);
+    const fillIdx = tailSlots.findIndex((x) => x.fill);
+    const tailMs = tailSlots.map((x) => (x.fill ? 0 : (x.min || 0) * 60000));
+    const budget = actualSessionEndMs(session, rt) - rt.startedAt;
+    const base = cascadeDurations(tailMs, budget, fillIdx)[0] || 0;
+    const current = getAdjustMs(rt, rt.index, 'run');
+    setAdjustMs(rt, rt.index, 'run', Math.max(-base, Math.min(budget - base, current + ms)));
+  } else {
+    const curAdj = getAdjustMs(rt, rt.index, rt.phase);
+    const curDur = currentPhaseDurMs(session, rt);
+    const nextAdj = curDur + ms < 0 ? curAdj - curDur : curAdj + ms;
+    setAdjustMs(rt, rt.index, rt.phase, nextAdj);
+  }
+
+  if (ms > 0) clearPhaseBeeps(session.id, rt.index);
+  saveRuntime();
   updateDynamic();
 }
 
-function updateDynamic() {
-  const nowClock = $('#now-clock'); // lives inside the card, absent on onboarding
-  if (nowClock) nowClock.innerHTML = fmtClockSmallSecHTML(new Date());
+let restartArmedId = null;
+let restartArmTimer = null;
 
-  const cls = currentClass();
-  if (!cls) {
+function disarmRestart() {
+  clearTimeout(restartArmTimer);
+  restartArmTimer = null;
+  if (!restartArmedId) return;
+  restartArmedId = null;
+  const btn = $('#btn-restart');
+  if (btn) {
+    btn.classList.remove('is-armed');
+    btn.innerHTML = ICO.rotateCcw;
+    btn.title = 'Restart from the beginning';
+  }
+}
+
+function restartSession() {
+  const session = currentSession();
+  if (!session) return;
+  const rt = rtFor(session.id);
+  if (session.kind === 'class' && rt.index === -1 && !rt.done) return;
+
+  // Inline two-tap confirmation instead of jarring native confirm() dialog
+  if (restartArmedId !== session.id) {
+    restartArmedId = session.id;
+    const btn = $('#btn-restart');
+    if (btn) {
+      btn.classList.add('is-armed');
+      btn.innerHTML = `${ICO.rotateCcw}<span>Restart?</span>`;
+      btn.title = 'Click again to confirm restart';
+    }
+    clearTimeout(restartArmTimer);
+    restartArmTimer = setTimeout(disarmRestart, 3500);
+    return;
+  }
+
+  disarmRestart();
+  stopVoiceListening();
+  runtime.byClass[session.id] = {
+    index: session.kind === 'conference' ? 0 : -1,
+    phase: session.kind === 'conference' ? 'ready' : 'run',
+    startedAt: null,
+    sessionStartedAt: null,
+    pausedAt: null,
+    done: false,
+    finishedAt: null,
+    starts: {},
+    talkStarts: {},
+    talkEnds: {},
+    qaStarts: {},
+    qaEnds: {},
+    skipped: {},
+    adjusts: {},
+    introStartedAt: null,
+    introDurMs: 0,
+    graceEndAt: null,
+    graceReason: '',
+    suppressAutoStart: session.kind === 'conference',
+  };
+  for (const key of [...beeped]) {
+    if (key.includes(`:${session.id}:`) || key.startsWith(`${session.id}:`)) beeped.delete(key);
+  }
+  saveRuntime();
+  renderChips();
+  renderStage();
+  showToast(`Restarted ${session.data.name}`);
+}
+
+/* ================= Tick Loop & Live Dynamic Updates ================= */
+
+function tick() {
+  if (IS_DISPLAY) return;
+  updateQuickTimerDynamic();
+
+  // Midnight rollover
+  if (runtime.date !== todayKey()) {
+    runtime = { date: todayKey(), selected: runtime.selected, byClass: {} };
+    beeped.clear();
+    applyDisplayPrefs();
+    saveRuntime();
+    renderChips();
+    renderStage();
+    return;
+  }
+
+  const session = currentSession();
+  if (session) {
+    const rt = rtFor(session.id);
+    const now = Date.now();
+    const slots = sessionSlots(session);
+
+    // 1. Grace countdown completion (Walk-away Delay / Voice Cue)
+    if (rt.phase === 'ready' && rt.graceEndAt && now >= rt.graceEndAt) {
+      beginPresentationTalk();
+      return;
+    }
+
+    // 2. Timed Intro auto-roll into Talk
+    if (rt.phase === 'ready' && rt.introStartedAt && rt.introDurMs > 0 && now >= rt.introStartedAt + rt.introDurMs) {
+      beginPresentationTalk();
+      return;
+    }
+
+    // 3. Scheduled wall-clock auto-start (Classes on scheduled days, or Conferences with a set start time)
+    if (sessionHasSchedule(session) && !rt.done && slots.length) {
+      const startMs = +startDateFromHHMM(session.data.start);
+      const endMs = startMs + sessionDurationMin(session) * 60000;
+      const meetsToday = session.kind === 'conference' || classMeetsOn(session.data, new Date(now));
+
+      if (meetsToday && now >= startMs && now < endMs) {
+        if (session.kind === 'class' && rt.index === -1) {
+          rt.index = 0;
+          rt.sessionStartedAt = startMs;
+          if (slots[0].kind === 'activity') {
+            rt.phase = 'run';
+            rt.startedAt = startMs;
+            rt.starts[0] = startMs;
+          } else {
+            // Auto-start straight into Group 1 Talk at the scheduled class start time
+            rt.phase = 'talk';
+            rt.startedAt = startMs;
+            rt.talkStarts[0] = startMs;
+          }
+          saveRuntime();
+          renderChips();
+          renderStage();
+          return;
+        }
+        if (session.kind === 'conference' && rt.index === 0 && rt.phase === 'ready' && !rt.talkStarts[0] && !rt.graceEndAt && !rt.suppressAutoStart) {
+          // Conference with an explicit start time auto-starts at that clock time
+          stopVoiceListening();
+          rt.sessionStartedAt = startMs;
+          rt.phase = 'talk';
+          rt.startedAt = startMs;
+          rt.talkStarts[0] = startMs;
+          saveRuntime();
+          renderChips();
+          renderStage();
+          return;
+        }
+      }
+    }
+  }
+
+  updateDynamic();
+  broadcastDisplayState(false);
+}
+
+// Hides interior boundary clock labels whenever an adjacent segment is too
+// narrow for two timestamps to sit side-by-side without overlapping (always
+// preserving the outer start and end times).
+function declutterSegTimes() {
+  const labels = [...document.querySelectorAll('#stage .seg-time')].filter((el) => el.style.display !== 'none');
+  if (labels.length < 3) {
+    labels.forEach((el) => { el.style.visibility = ''; });
+    return;
+  }
+  labels.forEach((el) => { el.style.visibility = ''; });
+  const endRect = labels[labels.length - 1].getBoundingClientRect();
+  let lastRight = labels[0].getBoundingClientRect().right;
+  for (let i = 1; i < labels.length - 1; i++) {
+    const r = labels[i].getBoundingClientRect();
+    if (r.left < lastRight + 6 || r.right + 6 > endRect.left) {
+      labels[i].style.visibility = 'hidden';
+    } else {
+      lastRight = r.right;
+    }
+  }
+}
+
+function updateDynamic() {
+  if (IS_DISPLAY) return;
+  const nowDate = new Date();
+  const nowClock = $('#now-clock');
+  if (nowClock) nowClock.innerHTML = fmtClockSmallSecHTML(nowDate);
+  const nowDateEl = $('#now-date');
+  if (nowDateEl) nowDateEl.textContent = fmtSubtleDate(nowDate);
+
+  const session = currentSession();
+  if (!session) {
     if (document.title !== 'Class Timer') document.title = 'Class Timer';
     return;
   }
-  const rt = rtFor(cls.id);
+
+  const rt = rtFor(session.id);
   const now = Date.now();
-  const start = +startDate(cls);
-  const acts = setFor(cls).activities;
+  const slots = sessionSlots(session);
+  const card = $('#stage-card');
   let title = 'Class Timer';
 
-  // Populated only while an activity is running; read by the segment loop
-  // below so the current segment's fill matches the big counter exactly.
+  // Reset card visual signal rings
+  if (card) card.classList.remove('state-warning', 'state-overdue', 'state-qa', 'state-paused', 'state-done');
+
+  const isPaused = rt.pausedAt != null;
+  const evalNow = isPaused ? rt.pausedAt : now;
+
   let durMs = 0;
   let elapsed = 0;
   let warning = false;
   let overdue = false;
 
   if (rt.done) {
-    title = `✓ ${cls.name}`;
+    if (card) card.classList.add('state-done');
+    title = `✓ ${session.data.name}`;
   } else if (rt.index === -1) {
-    // Counts down to the next time this class actually meets -- later
-    // today, tomorrow, or further out if it skipped today entirely.
-    const target = nextScheduledStart(cls, now);
+    const target = nextScheduledStart(session, now);
     const preRem = $('#pre-remaining');
     if (preRem) renderBigDur(preRem, target - now);
-    title = `in ${fmtDur(target - now)} · ${cls.name}`;
-  } else if (acts[rt.index]) {
-    durMs = activityDurMs(cls, rt);
-    elapsed = now - rt.startedAt;
-    const remaining = durMs - elapsed;
-    overdue = remaining < 0;
+    title = `in ${fmtDur(target - now)} · ${session.data.name}`;
+  } else if (slots[rt.index]) {
+    const slot = slots[rt.index];
 
-    // +1/+5 can't add more once this activity already runs to the class's
-    // end (nothing left downstream to take it from) — disable rather than
-    // let clicks silently do nothing.
-    const budget = actualClassEndMs(cls, rt) - rt.startedAt;
-    const atCap = durMs >= budget - 500; // small slack for ms-level rounding
-    document.querySelectorAll('#stage .time-add').forEach((b) => { b.disabled = atCap; });
+    if (slot.kind === 'presentation' && rt.phase === 'ready') {
+      // Grace countdown live update
+      const gEl = $('#grace-countdown');
+      if (gEl && rt.graceEndAt) {
+        gEl.textContent = Math.max(0, Math.ceil((rt.graceEndAt - now) / 1000));
+      }
+      // Timed intro progress bar
+      if (rt.introStartedAt && rt.introDurMs > 0) {
+        const el = now - rt.introStartedAt;
+        const pct = Math.min(100, (el / rt.introDurMs) * 100);
+        const fill = $('#intro-prog-fill');
+        const rem = $('#intro-prog-rem');
+        if (fill) fill.style.width = pct.toFixed(1) + '%';
+        if (rem) rem.textContent = fmtDur(Math.max(0, rt.introDurMs - el));
+      }
+      // Scheduled conference start countdown on intro badge
+      const schedRem = $('#intro-sched-rem');
+      if (schedRem && sessionHasSchedule(session)) {
+        const target = nextScheduledStart(session, now);
+        schedRem.textContent = fmtDur(Math.max(0, target - now));
+      }
+      title = `Intro · ${slot.name}`;
+    } else {
+      durMs = currentPhaseDurMs(session, rt, evalNow);
+      elapsed = Math.max(0, evalNow - rt.startedAt);
+      const remaining = durMs - elapsed;
+      overdue = remaining < 0;
 
-    const big = $('#act-remaining');
-    if (big) {
-      if (!overdue) {
-        // Amber "wrap it up" phase for roughly the last 15% of the activity,
-        // clamped between 30 s and 2 min.
-        const warnMs = Math.min(120000, Math.max(30000, durMs * 0.15));
-        warning = remaining <= warnMs;
-        renderBigDur(big, remaining);
-        big.classList.remove('over');
-        big.classList.toggle('warn', warning);
-        title = `${fmtDur(remaining)} · ${acts[rt.index].name}`;
+      // Disable +add buttons if regular class activity is capped at class end
+      if (slot.kind === 'activity' && session.kind === 'class' && activePlanFor(session.data).mode === 'regular') {
+        const budget = actualSessionEndMs(session, rt) - rt.startedAt;
+        const atCap = durMs >= budget - 500;
+        document.querySelectorAll('#stage .time-add').forEach((b) => { b.disabled = atCap; });
       } else {
-        renderBigDur(big, -remaining, '+');
-        big.classList.add('over');
-        big.classList.remove('warn');
-        title = `⏰ +${fmtDur(-remaining)} · ${acts[rt.index].name}`;
-        const key = cls.id + ':' + rt.index;
-        if (!beeped.has(key)) {
-          beeped.add(key);
+        document.querySelectorAll('#stage .time-add').forEach((b) => { b.disabled = false; });
+      }
+
+      // Compute pre-end warning threshold
+      let warnMs = 0;
+      if (slot.kind === 'presentation' && rt.phase === 'talk') {
+        warnMs = (slot.talkWarnMin || 0) * 60000;
+      } else if (slot.kind === 'presentation' && rt.phase === 'qa') {
+        warnMs = (slot.qaWarnSec || 0) * 1000;
+      } else {
+        warnMs = Math.min(120000, Math.max(30000, durMs * 0.15));
+      }
+
+      warning = !overdue && warnMs > 0 && durMs > 0 && remaining <= warnMs;
+
+      // Fire warning / end / cap chimes & visual flashes once per phase (suppressed while paused)
+      if (!isPaused && warning) {
+        const wKey = `warn:${session.id}:${rt.index}:${rt.phase}`;
+        if (!beeped.has(wKey)) {
+          beeped.add(wKey);
+          if (slot.kind === 'presentation') warnChime();
+          triggerVisualFlash('warn');
+        }
+      }
+      if (!isPaused && overdue) {
+        const eKey = `end:${session.id}:${rt.index}:${rt.phase}`;
+        if (!beeped.has(eKey)) {
+          beeped.add(eKey);
           chime();
+          triggerVisualFlash('over');
+        }
+      }
+
+      // Check combined X+Y hard cap while still in Talk
+      let capReached = false;
+      if (slot.kind === 'presentation' && rt.phase === 'talk') {
+        const capMs = (slot.talkMin + slot.qaMin) * 60000;
+        capReached = elapsed >= capMs;
+        if (!isPaused && capReached) {
+          const cKey = `cap:${session.id}:${rt.index}:talk`;
+          if (!beeped.has(cKey)) {
+            beeped.add(cKey);
+            capChime();
+            triggerVisualFlash('over');
+          }
+        }
+      }
+
+      // Card visual signal rings
+      if (card) {
+        if (isPaused) card.classList.add('state-paused');
+        else if (overdue) card.classList.add('state-overdue');
+        else if (warning) card.classList.add('state-warning');
+        else if (slot.kind === 'presentation' && rt.phase === 'qa') card.classList.add('state-qa');
+      }
+
+      // Mini-label phase pills (presentation, conference & paused clarity)
+      const mini = $('#active-mini-label');
+      if (mini) {
+        const pausedPill = isPaused ? '<span class="phase-pill pill-paused">Paused</span>' : '';
+        if (slot.kind === 'presentation') {
+          const phaseText = rt.phase === 'qa' ? 'Q&A' : 'Presentation';
+          const phaseClass = rt.phase === 'qa' ? 'pill-qa' : '';
+          let statusPill = '';
+          if (capReached) {
+            statusPill = `<span class="phase-pill pill-over">Total cap (${slot.talkMin + slot.qaMin}m) reached</span>`;
+          } else if (overdue) {
+            statusPill = `<span class="phase-pill pill-over">${rt.phase === 'qa' ? 'Q&A time up' : 'Talk time up'}</span>`;
+          } else if (warning) {
+            const wLabel = rt.phase === 'qa'
+              ? (slot.qaWarnSec >= 60 ? `${Math.round(slot.qaWarnSec / 60)} min left` : `${slot.qaWarnSec}s left`)
+              : `${slot.talkWarnMin} min signal`;
+            statusPill = `<span class="phase-pill pill-warn">${wLabel}</span>`;
+          }
+          mini.innerHTML = `<span class="phase-pill ${phaseClass}">${esc(slot.name)} · ${phaseText}</span>${pausedPill}${statusPill}`;
+        } else {
+          mini.innerHTML = pausedPill;
+        }
+      }
+
+      // Main big countdown digits
+      const big = $('#act-remaining');
+      if (big) {
+        big.classList.remove('over', 'warn', 'qa-tone', 'paused');
+        if (isPaused) big.classList.add('paused');
+        if (!overdue) {
+          renderBigDur(big, remaining);
+          if (warning) big.classList.add('warn');
+          else if (slot.kind === 'presentation' && rt.phase === 'qa') big.classList.add('qa-tone');
+          title = `${isPaused ? '⏸ ' : ''}${fmtDur(remaining)} · ${slot.name}${slot.kind === 'presentation' && rt.phase === 'qa' ? ' Q&A' : ''}`;
+        } else {
+          renderBigDur(big, -remaining, '+');
+          big.classList.add('over');
+          title = `${isPaused ? '⏸ ' : '⏰ '}+${fmtDur(-remaining)} · ${slot.name}`;
+        }
+      }
+
+      // Telemetry stat pill (Presentation / Conference Q&A reserve or Talk actual)
+      if (slot.kind === 'presentation') {
+        const lbl = $('#left-stat-label');
+        const val = $('#left-stat-val');
+        const pill = $('#left-stat-pill');
+        if (lbl && val) {
+          val.classList.remove('over', 'warn', 'qa-tone');
+          if (rt.phase === 'talk') {
+            const qaLeft = liveQaReserveMs(slot, elapsed);
+            const shrinking = elapsed > slot.talkMin * 60000;
+            lbl.textContent = shrinking ? 'Q&A Left' : (slot.rollUnusedToQa ? 'Q&A Available' : 'Q&A Reserve');
+            renderBigDur(val, qaLeft);
+            if (qaLeft === 0) val.classList.add('over');
+            else if (shrinking) val.classList.add('warn');
+            else val.classList.add('qa-tone');
+            if (pill) {
+              pill.title = slot.rollUnusedToQa
+                ? `Unused talk rolls into Q&A (${slot.talkMin + slot.qaMin}m total cap)`
+                : `Max ${slot.qaMin}m Q&A (${slot.talkMin + slot.qaMin}m total cap)`;
+            }
+          } else if (rt.phase === 'qa') {
+            const actualTalk = (rt.talkStarts[rt.index] != null && rt.talkEnds[rt.index] != null)
+              ? Math.max(0, rt.talkEnds[rt.index] - rt.talkStarts[rt.index])
+              : slot.talkMin * 60000;
+            lbl.textContent = 'Talk';
+            renderBigDur(val, actualTalk);
+            if (actualTalk > slot.talkMin * 60000) val.classList.add('warn');
+            if (pill) pill.title = `Actual talk duration (of ${slot.talkMin}m max)`;
+          }
         }
       }
     }
   }
 
-  // Class window (start–end), next to the class name. Before the class
-  // starts this is its next scheduled window (today's, or a future day's if
-  // it doesn't meet today or already missed today's); once running or done,
-  // it's the actual window, which can differ from scheduled once time is
-  // added/lost.
+  // Session window next to title
   const windowEl = $('#class-window');
   if (windowEl) {
-    const winStart = rt.index === -1 ? nextScheduledStart(cls, now) : (rt.starts[0] ?? start);
-    const winEnd = rt.index === -1 ? winStart + classDurationMin(cls) * 60000 : actualClassEndMs(cls, rt);
-    windowEl.textContent = `${fmt12Date(new Date(winStart))} – ${fmt12Date(new Date(winEnd))}`;
+    if (sessionHasSchedule(session)) {
+      const winStart = rt.index === -1 ? nextScheduledStart(session, now) : actualSessionStartMs(session, rt);
+      const winEnd = winStart + sessionDurationMin(session) * 60000;
+      windowEl.textContent = `${fmt12Date(new Date(winStart))} – ${fmt12Date(new Date(winEnd))}`;
+    } else {
+      const conf = session.data;
+      windowEl.textContent = `${conf.talkMin}m talk + ${conf.qaMin}m Q&A`;
+    }
   }
 
-  // Small "time left in class", off to the side of the (now centered,
-  // full-size) activity counter — hidden on the last activity, since its
-  // own countdown already IS the class's remaining time at that point.
+  // Right stat rail: Left in class
   const classTimeEl = $('#class-time-left');
-  if (classTimeEl) {
-    const remain = actualClassEndMs(cls, rt) - now;
+  if (classTimeEl && session.kind === 'class') {
+    const remain = actualSessionEndMs(session, rt) - now;
     renderBigDur(classTimeEl, Math.abs(remain), remain < 0 ? '+' : '');
     classTimeEl.classList.toggle('over', remain < 0);
   }
 
-  // Segmented class bar: every segment's width and boundary position come
-  // from the live projected schedule, not the original plan. Completed
-  // segments use their real recorded duration; the last segment absorbs
-  // whatever that leaves so the bar always spans exactly 0–100%. This is
-  // why an activity ending early pushes everything after it left (and
-  // widens the last segment), while ending late pushes things right (and
-  // shrinks the last segment).
-  if (acts.length) {
-    const proj = projectSchedule(cls, rt, now);
-    const n = acts.length;
-    // Derive the 100% reference by summing the segments' own durations,
-    // rather than measuring end-to-end from the schedule. While the current
-    // activity is overdue, projectSchedule jumps its "cursor" for future
-    // segments straight to `now`, leaving a gap between the current
-    // segment's nominal end and the next one's start that isn't attributed
-    // to any segment. Measuring total end-to-end would count that gap but
-    // no segment would ever claim it, so the segments' widths would fall
-    // short of 100% and leave an invisible void — which, sitting right
-    // after the current segment, made the last segment look like it had
-    // vanished. Summing the segments directly guarantees they always add
-    // up to exactly 100%, gap or no gap.
-    const durations = proj.win.map((w) => Math.max(0, w.e - w.s));
-    const total = Math.max(1, durations.reduce((sum, d) => sum + d, 0));
-    const cumPct = [0];
-    durations.forEach((d) => cumPct.push(cumPct[cumPct.length - 1] + (d / total) * 100));
+  // Update Segmented Bar (Regular live cascading vs Presentation compound bars)
+  if (slots.length) {
+    if (session.kind === 'class' && activePlanFor(session.data).mode === 'regular') {
+      const proj = projectRegularSchedule(session.data, rt, evalNow);
+      const n = slots.length;
+      const durations = proj.win.map((w) => Math.max(0, w.e - w.s));
+      const total = Math.max(1, durations.reduce((sum, d) => sum + d, 0));
+      const cumPct = [0];
+      durations.forEach((d) => cumPct.push(cumPct[cumPct.length - 1] + (d / total) * 100));
 
-    document.querySelectorAll('#stage .seg-time').forEach((el) => {
-      const i = Number(el.dataset.i);
-      const t = i < n ? proj.win[i].s : proj.win[n - 1].e;
-      el.textContent = Number.isFinite(t) ? fmtHM(t) : '—';
-      el.style.left = cumPct[i].toFixed(3) + '%';
-    });
-    document.querySelectorAll('#stage .seg').forEach((seg) => {
-      const i = Number(seg.dataset.i);
-      const durationMs = durations[i];
-      seg.style.flexBasis = (cumPct[i + 1] - cumPct[i]).toFixed(3) + '%';
-      const dur = seg.querySelector('.seg-dur');
-      if (dur) dur.innerHTML = durationSmallSecHTML(durationMs);
-      const fill = seg.querySelector('.seg-fill');
-      seg.classList.remove('done', 'current', 'warning', 'overdue');
-      if (rt.done || (rt.index >= 0 && i < rt.index)) {
-        seg.classList.add('done');
-        fill.style.width = '100%';
-      } else if (!rt.done && i === rt.index) {
-        seg.classList.add('current');
-        if (overdue) seg.classList.add('overdue');
-        else if (warning) seg.classList.add('warning');
-        fill.style.width = overdue
-          ? '100%'
-          : durMs > 0 ? Math.min(100, (elapsed / durMs) * 100).toFixed(2) + '%' : '100%';
-      } else {
-        fill.style.width = '0%';
+      document.querySelectorAll('#stage .seg-time').forEach((el) => {
+        const i = Number(el.dataset.i);
+        const t = i < n ? proj.win[i].s : proj.win[n - 1].e;
+        el.textContent = Number.isFinite(t) ? fmtHM(t) : '—';
+        el.style.left = cumPct[i].toFixed(3) + '%';
+      });
+      declutterSegTimes();
+
+      const segEls = [...document.querySelectorAll('#stage .seg')];
+      segEls.forEach((seg) => {
+        const i = Number(seg.dataset.i);
+        const durationMs = durations[i];
+        seg.style.flexBasis = (cumPct[i + 1] - cumPct[i]).toFixed(3) + '%';
+        const dur = seg.querySelector('.seg-dur');
+        if (dur) dur.innerHTML = durationSmallSecHTML(durationMs);
+        const fill = seg.querySelector('.seg-fill');
+        seg.classList.remove('done', 'current', 'warning', 'overdue');
+        if (rt.done || (rt.index >= 0 && i < rt.index)) {
+          seg.classList.add('done');
+          fill.style.width = '100%';
+          seg.dataset.fillPct = '1';
+        } else if (!rt.done && i === rt.index) {
+          seg.classList.add('current');
+          if (overdue) seg.classList.add('overdue');
+          else if (warning) seg.classList.add('warning');
+          const frac = overdue ? 1 : (durMs > 0 ? Math.min(1, Math.max(0, elapsed / durMs)) : 1);
+          fill.style.width = (frac * 100).toFixed(2) + '%';
+          seg.dataset.fillPct = frac.toFixed(4);
+          seg.dataset.paused = isPaused ? '1' : '0';
+        } else {
+          fill.style.width = '0%';
+          seg.dataset.fillPct = '0';
+        }
+      });
+
+      // Center cutout drag dividers precisely inside the 5px gap between rounded pills
+      const barEl = $('#segbar');
+      const barRect = barEl ? barEl.getBoundingClientRect() : null;
+      document.querySelectorAll('#stage .seg-handle[data-handle]').forEach((h) => {
+        const idx = Number(h.dataset.handle);
+        const leftSeg = segEls[idx];
+        const rightSeg = segEls[idx + 1];
+        if (barRect && barRect.width > 0 && leftSeg && rightSeg) {
+          const lr = leftSeg.getBoundingClientRect();
+          const rr = rightSeg.getBoundingClientRect();
+          const midPx = ((lr.right + rr.left) / 2) - barRect.left;
+          h.style.left = `${midPx.toFixed(1)}px`;
+        } else if (cumPct[idx + 1] != null) {
+          h.style.left = cumPct[idx + 1].toFixed(3) + '%';
+        }
+      });
+
+      const driftEl = $('#drift');
+      if (driftEl) {
+        const mins = Math.round(proj.drift / 60000);
+        driftEl.classList.remove('behind', 'ahead');
+        if (rt.index >= 0 && !rt.done && Math.abs(mins) >= 1) {
+          driftEl.textContent = `${Math.abs(mins)} min ${mins > 0 ? 'behind' : 'ahead'}`;
+          driftEl.classList.add(mins > 0 ? 'behind' : 'ahead');
+        } else {
+          driftEl.textContent = '';
+        }
       }
-    });
+    } else {
+      // Presentation Day & Senior Conference live segment sizing, buffer & fills
+      const activePresPlan = session.kind === 'class' ? activePlanFor(session.data) : null;
+      const isClassPres = Boolean(activePresPlan && activePresPlan.mode === 'presentations');
+      const showBuffer = isClassPres && activePresPlan.presentations.showBuffer !== false;
+      const proj = projectPresentationSchedule(session, rt, evalNow);
+      const slotDurs = proj.win.map((w, i) => (rt.skipped[i] ? 0 : Math.max(0, w.e - w.s)));
+      const bufMs = showBuffer ? proj.bufferMs : 0;
+      const totalMs = Math.max(1, slotDurs.reduce((acc, d) => acc + d, 0) + bufMs);
 
-    const driftEl = $('#drift');
-    if (driftEl) {
-      const mins = Math.round(proj.drift / 60000);
-      driftEl.classList.remove('behind', 'ahead');
-      if (rt.index >= 0 && !rt.done && Math.abs(mins) >= 1) {
-        driftEl.textContent = `${Math.abs(mins)} min ${mins > 0 ? 'behind' : 'ahead'}`;
-        driftEl.classList.add(mins > 0 ? 'behind' : 'ahead');
-      } else {
-        driftEl.textContent = '';
+      if (isClassPres) {
+        const allDurs = showBuffer ? [...slotDurs, bufMs] : slotDurs;
+        const cumPct = [0];
+        allDurs.forEach((d) => cumPct.push(cumPct[cumPct.length - 1] + (d / totalMs) * 100));
+
+        // Update projected clock boundary labels above the presentation bar
+        const boundTimes = [];
+        for (let i = 0; i < slots.length; i++) boundTimes.push(proj.win[i].s);
+        const lastSlotEnd = slots.length ? proj.win[slots.length - 1].e : proj.classEnd;
+        if (showBuffer) {
+          boundTimes.push(lastSlotEnd);
+          boundTimes.push(Math.max(lastSlotEnd, proj.classEnd));
+        } else {
+          boundTimes.push(lastSlotEnd);
+        }
+
+        document.querySelectorAll('#stage .seg-time[data-pi]').forEach((el) => {
+          const idx = Number(el.dataset.pi);
+          const pct = cumPct[idx] ?? 100;
+          // Hide redundant label when buffer has shrunk to 0 (avoids overlap with end time)
+          const hideZeroBuf = showBuffer && bufMs <= 500 && idx === slots.length;
+          const hideSkipped = idx > 0 && idx < slots.length && rt.skipped[idx - 1];
+          el.style.display = (hideZeroBuf || hideSkipped) ? 'none' : '';
+          el.textContent = Number.isFinite(boundTimes[idx]) ? fmtHM(boundTimes[idx]) : '—';
+          el.style.left = pct.toFixed(3) + '%';
+        });
+        declutterSegTimes();
+
+        // Update live Buffer segment width & remaining duration
+        const bufEl = $('#seg-buffer');
+        if (bufEl) {
+          const bufPct = (bufMs / totalMs) * 100;
+          bufEl.style.flexBasis = bufPct.toFixed(3) + '%';
+          bufEl.classList.toggle('empty', bufMs <= 500);
+          const bufDurEl = $('#seg-buffer-dur');
+          if (bufDurEl) bufDurEl.innerHTML = durationSmallSecHTML(bufMs);
+        }
+      }
+
+      document.querySelectorAll('#stage .seg[data-i]').forEach((seg) => {
+        const i = Number(seg.dataset.i);
+        if (isClassPres) {
+          seg.style.flexBasis = ((slotDurs[i] / totalMs) * 100).toFixed(3) + '%';
+          const durEl = seg.querySelector('.seg-dur');
+          if (durEl) durEl.innerHTML = durationSmallSecHTML(slotDurs[i]);
+        }
+        const fill = seg.querySelector('.seg-fill');
+        seg.classList.remove('done', 'current', 'warning', 'overdue');
+        if (rt.done || (rt.index >= 0 && i < rt.index)) {
+          seg.classList.add('done');
+          fill.style.width = '100%';
+          seg.dataset.fillPct = '1';
+        } else if (!rt.done && i === rt.index) {
+          seg.classList.add('current');
+          if (overdue) seg.classList.add('overdue');
+          else if (warning) seg.classList.add('warning');
+          const frac = overdue ? 1 : (durMs > 0 ? Math.min(1, Math.max(0, elapsed / durMs)) : 1);
+          fill.style.width = (frac * 100).toFixed(2) + '%';
+          seg.dataset.fillPct = frac.toFixed(4);
+          seg.dataset.paused = isPaused ? '1' : '0';
+        } else {
+          fill.style.width = '0%';
+          seg.dataset.fillPct = '0';
+        }
+      });
+
+      document.querySelectorAll('#stage .seg-compound[data-ci]').forEach((comp) => {
+        const i = Number(comp.dataset.ci);
+        comp.style.flexBasis = ((slotDurs[i] / totalMs) * 100).toFixed(3) + '%';
+        comp.style.display = rt.skipped[i] ? 'none' : '';
+        comp.classList.toggle('current', !rt.done && i === rt.index);
+        const talkSub = comp.querySelector('[data-sub="talk"]');
+        const qaSub = comp.querySelector('[data-sub="qa"]');
+
+        // Live-adjust Talk and Q&A sub-segment widths & labels (early finish,
+        // unused-time roll-over, overrun shrinkage, or completed actuals).
+        const sub = proj.subs[i];
+        if (sub && !rt.skipped[i]) {
+          const subTotal = Math.max(1, sub.talkMs + sub.qaMs);
+          if (talkSub) {
+            talkSub.style.flexBasis = ((sub.talkMs / subTotal) * 100).toFixed(3) + '%';
+            const td = talkSub.querySelector('.seg-dur');
+            if (td) td.innerHTML = durationSmallSecHTML(sub.talkMs);
+          }
+          if (qaSub) {
+            const hideQa = sub.qaMs <= 500 && !(!rt.done && i === rt.index && rt.phase === 'qa');
+            qaSub.style.display = hideQa ? 'none' : '';
+            qaSub.style.flexBasis = ((sub.qaMs / subTotal) * 100).toFixed(3) + '%';
+            const qd = qaSub.querySelector('.seg-dur');
+            if (qd) qd.innerHTML = durationSmallSecHTML(sub.qaMs);
+          }
+        }
+
+        const updateSub = (el, isDone, isCur) => {
+          if (!el) return;
+          const fill = el.querySelector('.seg-fill');
+          el.classList.remove('done', 'current', 'warning', 'overdue');
+          if (rt.skipped[i]) {
+            fill.style.width = '0%';
+            return;
+          }
+          if (isDone) {
+            el.classList.add('done');
+            fill.style.width = '100%';
+            el.dataset.fillPct = '1';
+          } else if (isCur) {
+            el.classList.add('current');
+            if (overdue) el.classList.add('overdue');
+            else if (warning) el.classList.add('warning');
+            const frac = overdue ? 1 : (durMs > 0 ? Math.min(1, Math.max(0, elapsed / durMs)) : 1);
+            fill.style.width = (frac * 100).toFixed(2) + '%';
+            el.dataset.fillPct = frac.toFixed(4);
+            el.dataset.paused = isPaused ? '1' : '0';
+          } else {
+            fill.style.width = '0%';
+            el.dataset.fillPct = '0';
+          }
+        };
+
+        const pastSlot = rt.done || (rt.index >= 0 && i < rt.index);
+        const isCurSlot = !rt.done && i === rt.index;
+        updateSub(talkSub, pastSlot || (isCurSlot && rt.phase === 'qa'), isCurSlot && rt.phase === 'talk');
+        updateSub(qaSub, pastSlot, isCurSlot && rt.phase === 'qa');
+      });
+
+      const driftEl = $('#drift');
+      if (driftEl) {
+        driftEl.classList.remove('behind', 'ahead');
+        const activeSlot = rt.index >= 0 && !rt.done ? slots[rt.index] : null;
+        if (activeSlot && activeSlot.kind === 'presentation') {
+          driftEl.textContent = `${activeSlot.talkMin}m Talk + ${activeSlot.qaMin}m Q&A · ${activeSlot.rollUnusedToQa ? 'Roll unused' : 'Strict Q&A max'}`;
+        } else {
+          driftEl.textContent = '';
+        }
       }
     }
   }
 
   if (document.title !== title) document.title = title;
+  ensureBarShaderLoop();
 }
 
-/* ================= Settings panel ================= */
+/* ================= Settings Panel ================= */
 
-function openSettings() {
+function openSettings({ focusSync = false } = {}) {
   renderSettings();
+  renderBarStylePicker();
   $('#settings-overlay').classList.remove('hidden');
+  ensureBarShaderLoop();
+  if (focusSync) {
+    const sec = $('#section-sync');
+    if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setTimeout(() => { ($('#sync-gist-url') || $('#sync-token'))?.focus(); }, 150);
+  }
 }
 
 function closeSettings() {
   $('#settings-overlay').classList.add('hidden');
 }
 
-function setOptionsHTML(selectedId) {
-  return config.activitySets.map((s) =>
-    `<option value="${s.id}" ${s.id === selectedId ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
-}
-
 function renderSettings() {
-  const setsList = $('#sets-list');
-  setsList.innerHTML = config.activitySets.map((s) => {
-    const total = s.activities.reduce((sum, a) => sum + (a.min || 0), 0);
-    return `
-      <div class="set-card" data-set="${s.id}">
-        <div class="set-head">
-          <input class="in set-name" data-field="set-name" value="${esc(s.name)}" placeholder="Set name">
-          <span class="set-total">${total} min total</span>
-          <button class="icon-btn" data-action="del-set" title="Delete this set">✕</button>
-        </div>
-        <div class="acts">
-          ${s.activities.map((a, i) => `
-            <div class="act-row" data-act="${a.id}">
-              <input class="in act-name" data-field="act-name" value="${esc(a.name)}" placeholder="Activity name">
-              <input class="in act-min" data-field="act-min" type="number" min="1" value="${a.min}">
-              <span class="unit">min</span>
-              <button class="icon-btn" data-action="act-up" title="Move up" ${i === 0 ? 'disabled' : ''}>↑</button>
-              <button class="icon-btn" data-action="act-down" title="Move down" ${i === s.activities.length - 1 ? 'disabled' : ''}>↓</button>
-              <button class="icon-btn" data-action="del-act" title="Remove activity">✕</button>
-            </div>`).join('')}
-        </div>
-        <button class="btn small" data-action="add-act">+ Add activity</button>
-      </div>`;
-  }).join('') || '<p class="muted">No activity sets yet.</p>';
-
   const classesList = $('#classes-list');
   classesList.innerHTML = config.classes.map((c) => `
     <div class="class-row" data-class="${c.id}">
       <input class="in" data-field="cls-name" value="${esc(c.name)}" placeholder="Class name">
       <input class="in" data-field="cls-start" type="time" value="${c.start}">
-      <input class="in" data-field="cls-dur" type="number" min="1" placeholder="auto" value="${c.durationMin ?? ''}" title="Class duration in minutes; leave blank to use the activity total">
-      <select class="in" data-field="cls-set">${setOptionsHTML(c.setId)}</select>
+      <input class="in" data-field="cls-dur" type="number" min="1" placeholder="auto" value="${c.durationMin ?? ''}" title="Class duration in minutes">
+      <select class="in" data-field="cls-mode">
+        <option value="regular" ${c.plan.mode === 'regular' ? 'selected' : ''}>Regular</option>
+        <option value="presentations" ${c.plan.mode === 'presentations' ? 'selected' : ''}>Presentations</option>
+      </select>
       <button class="icon-btn" data-action="del-class" title="Remove class">✕</button>
       <div class="class-days">
         ${DAY_NAMES.map((name, day) => `
@@ -989,13 +3841,51 @@ function renderSettings() {
       </div>
     </div>`).join('') || '<p class="muted">No classes yet.</p>';
 
+  const confList = $('#conferences-list');
+  confList.innerHTML = config.conferences.map((conf) => `
+    <div class="conf-setup-row" data-conf="${conf.id}">
+      <input class="in" data-field="sconf-name" value="${esc(conf.name)}" placeholder="Conference name">
+      <input class="in" style="max-width:7rem" data-field="sconf-start" type="time" value="${esc(conf.start || '')}" title="Optional auto-start time">
+      <span class="unit">${conf.talkMin}m + ${conf.qaMin}m Q&amp;A · ${conf.speakers.length} speaker${conf.speakers.length === 1 ? '' : 's'}</span>
+      <button class="icon-btn" data-action="del-conf" title="Remove conference">✕</button>
+    </div>`).join('') || '<p class="muted">No conferences yet.</p>';
+
+  const setsList = $('#sets-list');
+  setsList.innerHTML = config.activitySets.map((s) => {
+    const total = s.activities.reduce((sum, a) => sum + (a.fill ? 0 : (a.min || 0)), 0);
+    const hasFill = s.activities.some((a) => a.fill);
+    return `
+      <div class="set-card" data-set="${s.id}">
+        <div class="set-head">
+          <input class="in set-name" data-field="set-name" value="${esc(s.name)}" placeholder="Template name">
+          <span class="set-total">${total} min${hasFill ? ' + rest' : ''}</span>
+          <button class="icon-btn" data-action="del-set" title="Delete template">✕</button>
+        </div>
+        <div class="acts">
+          ${s.activities.map((a, i) => `
+            <div class="act-row" data-act="${a.id}">
+              <input class="in act-name" data-field="act-name" value="${esc(a.name)}" placeholder="Activity name">
+              ${a.fill
+                ? '<span class="fill-badge">Rest</span>'
+                : `<input class="in act-min" data-field="act-min" type="number" min="1" value="${a.min}"><span class="unit">min</span>`
+              }
+              <button class="btn xs btn-fill ${a.fill ? 'active' : ''}" data-action="set-toggle-fill">${a.fill ? '★ Rest' : 'Rest'}</button>
+              <button class="icon-btn" data-action="act-up" title="Move up" ${i === 0 ? 'disabled' : ''}>↑</button>
+              <button class="icon-btn" data-action="act-down" title="Move down" ${i === s.activities.length - 1 ? 'disabled' : ''}>↓</button>
+              <button class="icon-btn" data-action="del-act" title="Remove activity">✕</button>
+            </div>`).join('')}
+        </div>
+        <button class="btn small" data-action="add-act">+ Add activity</button>
+      </div>`;
+  }).join('') || '<p class="muted">No saved templates yet.</p>';
+
   renderSyncPanel();
 }
 
 function refreshAfterConfigChange({ structural = false } = {}) {
   sanitizeRuntime();
   markConfigChanged();
-  if (structural) renderSettings();
+  if (structural && !$('#settings-overlay').classList.contains('hidden')) renderSettings();
   renderChips();
   renderStage();
 }
@@ -1007,13 +3897,21 @@ function handleSettingsClick(e) {
   const setEl = btn.closest('[data-set]');
   const actEl = btn.closest('[data-act]');
   const classEl = btn.closest('[data-class]');
+  const confEl = btn.closest('[data-conf]');
   const set = setEl && config.activitySets.find((s) => s.id === setEl.dataset.set);
   const cls = classEl && config.classes.find((c) => c.id === classEl.dataset.class);
 
   if (action === 'add-act' && set) {
-    set.activities.push({ id: uid(), name: 'New activity', min: 10 });
+    set.activities.push({ id: uid(), name: 'New activity', min: 10, fill: false });
   } else if (action === 'del-act' && set && actEl) {
     set.activities = set.activities.filter((a) => a.id !== actEl.dataset.act);
+  } else if (action === 'set-toggle-fill' && set && actEl) {
+    const a = set.activities.find((x) => x.id === actEl.dataset.act);
+    if (a) {
+      const next = !a.fill;
+      set.activities.forEach((x) => { x.fill = false; });
+      a.fill = next;
+    }
   } else if ((action === 'act-up' || action === 'act-down') && set && actEl) {
     const i = set.activities.findIndex((a) => a.id === actEl.dataset.act);
     const j = action === 'act-up' ? i - 1 : i + 1;
@@ -1021,20 +3919,18 @@ function handleSettingsClick(e) {
       [set.activities[i], set.activities[j]] = [set.activities[j], set.activities[i]];
     }
   } else if (action === 'del-set' && set) {
-    if (!confirm(`Delete activity set "${set.name}"?`)) return;
+    if (!confirm(`Delete template "${set.name}"?`)) return;
     config.activitySets = config.activitySets.filter((s) => s.id !== set.id);
-    const fallback = config.activitySets[0];
-    config.classes.forEach((c) => {
-      if (c.setId === set.id) c.setId = fallback ? fallback.id : '';
-    });
   } else if (action === 'del-class' && classEl) {
     config.classes = config.classes.filter((c) => c.id !== classEl.dataset.class);
+  } else if (action === 'del-conf' && confEl) {
+    config.conferences = config.conferences.filter((c) => c.id !== confEl.dataset.conf);
   } else if (action === 'toggle-day' && cls) {
     const day = Number(btn.dataset.day);
     const days = classDays(cls).slice();
     const idx = days.indexOf(day);
     if (idx >= 0) {
-      if (days.length > 1) days.splice(idx, 1); // always keep at least one day
+      if (days.length > 1) days.splice(idx, 1);
     } else {
       days.push(day);
     }
@@ -1052,11 +3948,13 @@ function handleSettingsChange(e) {
   const setEl = input.closest('[data-set]');
   const actEl = input.closest('[data-act]');
   const classEl = input.closest('[data-class]');
+  const confEl = input.closest('[data-conf]');
   const set = setEl && config.activitySets.find((s) => s.id === setEl.dataset.set);
   const cls = classEl && config.classes.find((c) => c.id === classEl.dataset.class);
+  const conf = confEl && config.conferences.find((c) => c.id === confEl.dataset.conf);
   const act = set && actEl && set.activities.find((a) => a.id === actEl.dataset.act);
 
-  if (field === 'set-name' && set) set.name = input.value.trim() || 'Untitled set';
+  if (field === 'set-name' && set) set.name = input.value.trim() || 'Untitled template';
   else if (field === 'act-name' && act) act.name = input.value.trim() || 'Activity';
   else if (field === 'act-min' && act) act.min = Math.max(1, Math.round(Number(input.value) || 1));
   else if (field === 'cls-name' && cls) cls.name = input.value.trim() || 'Class';
@@ -1064,36 +3962,64 @@ function handleSettingsChange(e) {
   else if (field === 'cls-dur' && cls) {
     const v = Math.round(Number(input.value));
     cls.durationMin = v > 0 ? v : null;
-  } else if (field === 'cls-set' && cls) cls.setId = input.value;
-  else return;
+  } else if (field === 'cls-mode' && cls) {
+    cls.plan.mode = input.value === 'presentations' ? 'presentations' : 'regular';
+  } else if (field === 'sconf-name' && conf) {
+    conf.name = input.value.trim() || 'Senior Conference';
+  } else if (field === 'sconf-start' && conf) {
+    conf.start = input.value || '';
+  } else return;
 
-  // Structural re-render only for fields that other parts of the panel display
-  // (set names appear in class dropdowns; minutes feed the set total).
   const structural = field === 'set-name' || field === 'act-min';
   refreshAfterConfigChange({ structural });
 }
 
 /* ================= Sync (GitHub Gist) ================= */
 
-// Settings and history live in a private Gist so pasting the same token on
-// another computer finds the same data automatically -- no need to copy a
-// Gist ID around by hand.
 const GIST_FILENAME = 'class-timer-data.json';
 const GIST_MARKER = 'class-timer-sync-data-v1';
 
-async function ghFetch(path, options = {}) {
-  const res = await fetch(`https://api.github.com${path}`, {
-    ...options,
-    headers: {
-      Authorization: `token ${sync.token}`,
-      Accept: 'application/vnd.github+json',
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-  });
+let toastTimer = null;
+function showToast(msg, isError = false) {
+  const el = $('#sync-toast');
+  if (!el || IS_DISPLAY) return;
+  el.textContent = msg;
+  el.classList.toggle('is-error', !!isError);
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 4200 : 2800);
+}
+
+// Extracts a GitHub Gist hex ID from either a full URL
+// (e.g. https://gist.github.com/username/0123456789abcdef0123456789abcdef)
+// or a bare ID.
+function parseGistId(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const withoutHash = s.split('#')[0].split('?')[0].replace(/\/+$/, '');
+  const lastSeg = withoutHash.split('/').pop() || '';
+  return /^[a-f0-9]{16,}$/i.test(lastSeg) ? lastSeg : '';
+}
+
+function isSyncConnected() {
+  return Boolean(sync.token || sync.gistId);
+}
+
+async function ghFetch(path, options = {}, { allowAnon = false } = {}) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.headers || {}),
+  };
+  if (sync.token) {
+    headers.Authorization = `token ${sync.token}`;
+  } else if (!allowAnon) {
+    throw new Error('GitHub token required to save changes to Gist');
+  }
+  const res = await fetch(`https://api.github.com${path}`, { ...options, headers });
   if (!res.ok) {
     let detail = '';
-    try { detail = (await res.json()).message || ''; } catch { /* body wasn't JSON */ }
+    try { detail = (await res.json()).message || ''; } catch { /* noop */ }
     throw new Error(detail || `GitHub API error (${res.status})`);
   }
   return res.json();
@@ -1101,12 +4027,9 @@ async function ghFetch(path, options = {}) {
 
 let gistLookupPromise = null;
 
-// Finds this app's data Gist among the token's own Gists (by filename), or
-// creates one if this is the first computer to ever connect. Concurrent
-// callers share one in-flight lookup so two near-simultaneous syncs can't
-// each end up creating their own Gist.
 function findOrCreateGist() {
   if (sync.gistId) return Promise.resolve(sync.gistId);
+  if (!sync.token) return Promise.reject(new Error('Enter a Gist URL/ID or GitHub token'));
   if (gistLookupPromise) return gistLookupPromise;
   const lookup = (async () => {
     for (let page = 1; page <= 5; page++) {
@@ -1120,26 +4043,19 @@ function findOrCreateGist() {
       body: JSON.stringify({
         description: GIST_MARKER,
         public: false,
-        files: { [GIST_FILENAME]: { content: JSON.stringify({ version: 1, config, history: historyLog }, null, 2) } },
+        files: { [GIST_FILENAME]: { content: JSON.stringify({ version: 2, config, history: historyLog }, null, 2) } },
       }),
     });
     sync.gistId = created.id;
     saveSync();
     return sync.gistId;
   })();
-  // Assigning the .finally()-derived promise itself (rather than calling
-  // .finally() on the side and discarding its result) avoids leaving an
-  // orphaned promise whose rejection nothing awaits -- that would otherwise
-  // surface as a stray "unhandled rejection" console error on a failed
-  // lookup, even though the caller's own await/catch handles it correctly.
   gistLookupPromise = lookup.finally(() => { gistLookupPromise = null; });
   return gistLookupPromise;
 }
 
-// Merges by (class, actual start time) rather than by id, so a run that
-// somehow ends up recorded independently on two computers collapses into
-// one entry -- keeping whichever version finished later.
 function mergeHistory(remoteHistory) {
+  const before = historyLog.length;
   const map = new Map();
   for (const h of [...historyLog, ...(remoteHistory || [])]) {
     const key = h.classId + '|' + h.actualStart;
@@ -1148,79 +4064,158 @@ function mergeHistory(remoteHistory) {
   }
   historyLog = [...map.values()].sort((a, b) => (b.actualStart || 0) - (a.actualStart || 0));
   saveHistory();
+  return historyLog.length !== before;
 }
 
-async function pullFromGist() {
+function pickGistDataFile(gist) {
+  if (!gist || !gist.files) return null;
+  if (gist.files[GIST_FILENAME]) return gist.files[GIST_FILENAME];
+  const jsonFile = Object.values(gist.files).find((f) => f && /\.json$/i.test(f.filename));
+  return jsonFile || Object.values(gist.files)[0] || null;
+}
+
+async function pullFromGist({ force = false, promptOnConflict = false, silent = false } = {}) {
+  if (!isSyncConnected()) return { updatedConfig: false, updatedHistory: false };
   const id = await findOrCreateGist();
-  const gist = await ghFetch(`/gists/${id}`);
-  const file = gist.files[GIST_FILENAME];
-  if (!file) return;
+  const gist = await ghFetch(`/gists/${id}`, {}, { allowAnon: true });
+  const file = pickGistDataFile(gist);
+  if (!file) return { updatedConfig: false, updatedHistory: false };
+
   const raw = file.truncated ? await (await fetch(file.raw_url)).text() : file.content;
   const remote = JSON.parse(raw || '{}');
-  // Settings are last-write-wins by timestamp; history is additive, so it
-  // always merges regardless of which side's config is newer.
+  const remoteCfg = remote.config && typeof remote.config === 'object' ? remote.config : null;
   const localTs = config.updatedAt || 0;
-  const remoteTs = (remote.config && remote.config.updatedAt) || 0;
-  if (remote.config && remoteTs > localTs) {
-    config = remote.config;
-    saveConfig();
-    sanitizeRuntime();
+  const remoteTs = (remoteCfg && remoteCfg.updatedAt) || (remoteCfg ? 1 : 0);
+
+  let updatedConfig = false;
+  if (remoteCfg) {
+    let shouldAdopt = force || remoteTs > localTs || !localTs;
+    if (!shouldAdopt && promptOnConflict && localTs > remoteTs) {
+      shouldAdopt = confirm(
+        'This Gist already has saved classes & plans.\n\nClick OK to load them from the Gist (recommended), or Cancel to keep this device’s local setup.'
+      );
+    }
+    if (shouldAdopt) {
+      config = migrateConfig(remoteCfg);
+      // Preserve remote's updatedAt so we don't immediately re-push unchanged data
+      config.updatedAt = remoteCfg.updatedAt || Date.now();
+      saveConfig();
+      sanitizeRuntime();
+      updatedConfig = true;
+    }
   }
-  mergeHistory(remote.history);
+
+  const updatedHistory = mergeHistory(remote.history);
   sync.lastSyncAt = Date.now();
   saveSync();
-  renderSettings();
-  renderChips();
-  renderStage();
-  if (!$('#history-overlay').classList.contains('hidden')) renderHistory();
+
+  if (updatedConfig || updatedHistory) {
+    if (!$('#settings-overlay').classList.contains('hidden')) renderSettings();
+    renderChips();
+    renderStage();
+    if (!$('#history-overlay').classList.contains('hidden')) renderHistory();
+    if (updatedConfig && !silent) showToast('☁ Loaded latest classes & plans from Gist');
+  }
+  updateSyncIndicators();
+  return { updatedConfig, updatedHistory };
 }
 
-async function pushToGist() {
-  if (!sync.token) return;
+let pushTimer = null;
+let hasPendingPush = false;
+
+async function pushToGist({ keepalive = false, notify = false } = {}) {
+  if (!sync.token) return false;
+  clearTimeout(pushTimer);
+  pushTimer = null;
+  hasPendingPush = false;
+
   const id = await findOrCreateGist();
+  const content = JSON.stringify({ version: 2, config, history: historyLog }, null, 2);
   await ghFetch(`/gists/${id}`, {
     method: 'PATCH',
+    keepalive,
     body: JSON.stringify({
-      files: { [GIST_FILENAME]: { content: JSON.stringify({ version: 1, config, history: historyLog }, null, 2) } },
+      files: { [GIST_FILENAME]: { content } },
     }),
   });
   sync.lastSyncAt = Date.now();
   saveSync();
-  if (syncStatus.state !== 'error') setSyncStatus('ok');
+  setSyncStatus('ok');
+  if (notify) showToast('☁ Saved classes & plans to Gist');
+  return true;
 }
 
-let pushTimer = null;
-// Debounced so a burst of edits (typing an activity name, several settings
-// clicks in a row) sends one push, not one per keystroke.
-function scheduleSyncPush(delay = 3000) {
+function scheduleSyncPush(delay = 1200) {
   if (!sync.token) return;
+  hasPendingPush = true;
   clearTimeout(pushTimer);
+  setSyncStatus('saving');
   pushTimer = setTimeout(() => {
     pushToGist().catch((err) => setSyncStatus('error', err.message));
   }, delay);
 }
 
-function maybePull() {
-  if (!sync.token) return;
-  if (sync.lastSyncAt && Date.now() - sync.lastSyncAt < 15000) return;
-  pullFromGist().catch((err) => setSyncStatus('error', err.message));
+function flushPendingSync(keepalive = false) {
+  if (!sync.token || !hasPendingPush) return;
+  clearTimeout(pushTimer);
+  pushTimer = null;
+  pushToGist({ keepalive }).catch((err) => setSyncStatus('error', err.message));
+}
+
+function maybePull({ forceCooldown = false } = {}) {
+  if (!isSyncConnected() || hasPendingPush) return;
+  if (!forceCooldown && sync.lastSyncAt && Date.now() - sync.lastSyncAt < 15000) return;
+  pullFromGist()
+    .then(() => { if (syncStatus.state !== 'error') setSyncStatus('ok'); })
+    .catch((err) => setSyncStatus('error', err.message));
 }
 
 function setSyncStatus(state, message = '') {
   syncStatus = { state, message };
   renderSyncPanel();
-  updateSyncBadge();
+  updateSyncIndicators();
 }
 
-// A small red dot on the Setup button itself, so a sync failure (expired
-// token, offline, etc.) is noticeable without having to open Setup to find
-// it -- the badge clears itself the moment a sync succeeds again.
-function updateSyncBadge() {
-  const btn = $('#btn-settings');
-  if (!btn) return;
-  const hasError = !!sync.token && syncStatus.state === 'error';
-  btn.classList.toggle('sync-error', hasError);
-  btn.title = hasError ? `Sync error: ${syncStatus.message} — open Setup to reconnect` : '';
+function updateSyncIndicators() {
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const setupBtn = $('#btn-settings');
+  const hasError = !isOffline && isSyncConnected() && syncStatus.state === 'error';
+  if (setupBtn) {
+    setupBtn.classList.toggle('sync-error', hasError);
+    setupBtn.title = hasError ? `Sync error: ${syncStatus.message} — open Setup to fix` : '';
+  }
+
+  const topBtn = $('#btn-sync-top');
+  const topLabel = $('#sync-top-label');
+  if (!topBtn || !topLabel) return;
+
+  topBtn.classList.remove('is-ok', 'is-readonly', 'is-busy', 'is-error', 'is-offline');
+  if (isOffline) {
+    topBtn.classList.add('is-offline');
+    topLabel.textContent = 'Offline';
+    topBtn.title = hasPendingPush
+      ? 'Offline — changes saved locally and will sync to Gist when reconnected'
+      : 'Offline — working locally; sync resumes automatically when back online';
+  } else if (!isSyncConnected()) {
+    topLabel.textContent = 'Sync';
+    topBtn.title = 'Connect GitHub Gist to plan at home and pick up on your laptop/tablet';
+  } else if (syncStatus.state === 'error') {
+    topBtn.classList.add('is-error');
+    topLabel.textContent = 'Sync error';
+    topBtn.title = `Sync error: ${syncStatus.message} — click to open Sync settings`;
+  } else if (syncStatus.state === 'syncing' || syncStatus.state === 'connecting' || syncStatus.state === 'saving' || hasPendingPush) {
+    topBtn.classList.add('is-busy');
+    topLabel.textContent = syncStatus.state === 'saving' || hasPendingPush ? 'Saving…' : 'Syncing…';
+    topBtn.title = 'Syncing classes & plans with GitHub Gist…';
+  } else if (!sync.token && sync.gistId) {
+    topBtn.classList.add('is-readonly');
+    topLabel.textContent = 'Gist';
+    topBtn.title = `Read-only Gist connected (last pulled ${sync.lastSyncAt ? timeAgo(sync.lastSyncAt) : 'never'}) — click to refresh`;
+  } else {
+    topBtn.classList.add('is-ok');
+    topLabel.textContent = 'Synced';
+    topBtn.title = `Synced with GitHub Gist (${sync.lastSyncAt ? timeAgo(sync.lastSyncAt) : 'ready'}) — click to sync now`;
+  }
 }
 
 function timeAgo(ts) {
@@ -1233,20 +4228,38 @@ function timeAgo(ts) {
 }
 
 async function connectSync() {
-  const input = $('#sync-token');
-  const token = input && input.value.trim();
-  if (!token) return;
+  const tokenIn = $('#sync-token');
+  const gistIn = $('#sync-gist-url');
+  const token = (tokenIn && tokenIn.value.trim()) || sync.token || '';
+  const rawGist = gistIn ? gistIn.value.trim() : '';
+  const parsedId = rawGist ? parseGistId(rawGist) : (sync.gistId || '');
+
+  if (rawGist && !parsedId) {
+    setSyncStatus('error', 'Could not recognize that Gist URL or ID.');
+    return;
+  }
+  if (!token && !parsedId) {
+    setSyncStatus('error', 'Paste a GitHub token (for two-way sync) or a Gist URL (for read-only pickup).');
+    return;
+  }
+
+  const prevSync = { ...sync };
   sync.token = token;
+  sync.gistId = parsedId;
   saveSync();
   setSyncStatus('connecting');
+
   try {
+    const hadGistBefore = Boolean(parsedId);
     await findOrCreateGist();
-    await pullFromGist();
-    await pushToGist();
+    const { updatedConfig } = await pullFromGist({ force: !token, promptOnConflict: true, silent: true });
+    if (token && (!updatedConfig || !hadGistBefore)) {
+      await pushToGist();
+    }
     setSyncStatus('ok');
+    showToast(token ? '☁ Connected — two-way Gist sync active' : '☁ Connected — loaded classes from Gist (read-only)');
   } catch (err) {
-    sync.token = '';
-    sync.gistId = '';
+    sync = prevSync;
     saveSync();
     setSyncStatus('error', err.message);
   }
@@ -1254,17 +4267,57 @@ async function connectSync() {
 
 function disconnectSync() {
   clearTimeout(pushTimer);
+  hasPendingPush = false;
   sync = { token: '', gistId: '', lastSyncAt: null };
   saveSync();
   setSyncStatus('idle');
 }
 
 async function manualSyncNow() {
+  if (!isSyncConnected()) {
+    openSettings({ focusSync: true });
+    return;
+  }
   setSyncStatus('syncing');
   try {
-    await pullFromGist();
-    await pushToGist();
+    const { updatedConfig } = await pullFromGist({ force: !sync.token, silent: true });
+    if (sync.token && (!updatedConfig || hasPendingPush)) {
+      await pushToGist();
+      showToast('☁ Synced classes & plans with Gist');
+    } else if (updatedConfig) {
+      showToast('☁ Loaded latest classes & plans from Gist');
+    } else {
+      showToast('☁ Already up to date with Gist');
+    }
     setSyncStatus('ok');
+  } catch (err) {
+    setSyncStatus('error', err.message);
+    showToast(`Sync failed: ${err.message}`, true);
+  }
+}
+
+async function forcePullNow() {
+  if (!isSyncConnected()) return;
+  if (hasPendingPush && !confirm('Discard unsaved local edits and load the Gist copy?')) return;
+  clearTimeout(pushTimer);
+  hasPendingPush = false;
+  setSyncStatus('syncing');
+  try {
+    await pullFromGist({ force: true, silent: true });
+    setSyncStatus('ok');
+    showToast('☁ Pulled classes & plans from Gist');
+  } catch (err) {
+    setSyncStatus('error', err.message);
+  }
+}
+
+async function forcePushNow() {
+  if (!sync.token) return;
+  setSyncStatus('saving');
+  try {
+    config.updatedAt = Date.now();
+    saveConfig();
+    await pushToGist({ notify: true });
   } catch (err) {
     setSyncStatus('error', err.message);
   }
@@ -1273,34 +4326,60 @@ async function manualSyncNow() {
 function renderSyncPanel() {
   const el = $('#sync-panel');
   if (!el) return;
-  if (!sync.token) {
+
+  if (!isSyncConnected()) {
     el.innerHTML = `
-      <div class="sync-row">
-        <input type="password" id="sync-token" class="in" placeholder="GitHub personal access token (gist scope)" autocomplete="off">
-        <button id="btn-sync-connect" class="btn small">Connect</button>
+      <div class="sync-fields">
+        <div class="field-stack">
+          <label>GitHub Gist URL or ID <span class="unit">(optional with token; standalone for read-only pickup)</span></label>
+          <input type="text" id="sync-gist-url" class="in" placeholder="https://gist.github.com/username/..." autocomplete="off">
+        </div>
+        <div class="field-stack">
+          <label>GitHub Personal Access Token <span class="unit">(classic, <code>gist</code> scope — required to save changes)</span></label>
+          <input type="password" id="sync-token" class="in" placeholder="ghp_..." autocomplete="off">
+        </div>
       </div>
-      <p class="muted">Create a <em>classic</em> token at github.com &rarr; Settings &rarr; Developer settings &rarr; Personal access tokens, with only the "gist" box checked. It's stored in this browser only, never sent anywhere but GitHub.</p>
+      <div class="sync-row">
+        <button id="btn-sync-connect" class="btn small accent-outline">Connect Gist</button>
+      </div>
+      <p class="muted"><strong>Home + Laptop/Tablet:</strong> paste your GitHub token (and optionally your Gist URL) on each device for automatic two-way sync. <strong>Shared classroom PC:</strong> paste just the Gist URL for safe read-only pickup.</p>
       ${syncStatus.state === 'error' ? `<p class="sync-status error">Couldn't connect: ${esc(syncStatus.message)}</p>` : ''}
       ${syncStatus.state === 'connecting' ? '<p class="sync-status">Connecting…</p>' : ''}
     `;
     $('#btn-sync-connect').addEventListener('click', connectSync);
   } else {
-    const statusText = syncStatus.state === 'syncing' || syncStatus.state === 'connecting'
-      ? 'Syncing…'
-      : syncStatus.state === 'error'
-        ? `Sync error: ${esc(syncStatus.message)}`
-        : `Last synced ${sync.lastSyncAt ? timeAgo(sync.lastSyncAt) : 'never'}`;
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isReadOnly = !sync.token;
+    const statusText = isOffline
+      ? (hasPendingPush ? 'Offline — changes queued locally and will push automatically once back online.' : 'Offline — working from local cache; sync resumes automatically when online.')
+      : syncStatus.state === 'syncing' || syncStatus.state === 'connecting'
+        ? 'Syncing with GitHub…'
+        : syncStatus.state === 'saving' || hasPendingPush
+          ? 'Saving changes to Gist…'
+          : syncStatus.state === 'error'
+            ? `Sync error: ${esc(syncStatus.message)}`
+            : `Last synced ${sync.lastSyncAt ? timeAgo(sync.lastSyncAt) : 'never'}`;
     el.innerHTML = `
       <div class="sync-row">
-        <span class="sync-badge">Connected</span>
-        <button id="btn-sync-now" class="btn small">Sync now</button>
+        <span class="sync-badge ${isReadOnly ? 'readonly' : ''}">${isReadOnly ? 'Connected · Read-only' : 'Connected · Two-way'}</span>
+        <button id="btn-sync-now" class="btn small accent-outline">${isReadOnly ? 'Refresh from Gist' : 'Sync now'}</button>
+        <button id="btn-sync-pull" class="btn small">Pull from Gist</button>
+        ${!isReadOnly ? '<button id="btn-sync-push" class="btn small">Push to Gist</button>' : ''}
         <button id="btn-sync-disconnect" class="btn small ghost">Disconnect</button>
       </div>
       <p class="sync-status ${syncStatus.state === 'error' ? 'error' : ''}">${statusText}</p>
-      <p class="muted sync-gist-id">Data lives in <a href="https://gist.github.com/${sync.gistId}" target="_blank" rel="noopener">this Gist</a> on your GitHub account.</p>
+      <p class="muted sync-gist-id">Gist: <a href="https://gist.github.com/${esc(sync.gistId)}" target="_blank" rel="noopener">gist.github.com/${esc(sync.gistId)}</a></p>
+      ${isReadOnly ? `
+        <div class="sync-row" style="margin-top:0.5rem">
+          <input type="password" id="sync-token" class="in" placeholder="Add GitHub token (gist scope) to save edits back" autocomplete="off">
+          <button id="btn-sync-connect" class="btn small">Enable saving</button>
+        </div>` : ''}
     `;
     $('#btn-sync-now').addEventListener('click', manualSyncNow);
+    $('#btn-sync-pull').addEventListener('click', forcePullNow);
+    $('#btn-sync-push')?.addEventListener('click', forcePushNow);
     $('#btn-sync-disconnect').addEventListener('click', disconnectSync);
+    $('#btn-sync-connect')?.addEventListener('click', connectSync);
   }
 }
 
@@ -1309,33 +4388,266 @@ function renderSyncPanel() {
 function openHistory() {
   renderHistory();
   $('#history-overlay').classList.remove('hidden');
+  ensureBarShaderLoop();
 }
 
 function closeHistory() {
   $('#history-overlay').classList.add('hidden');
 }
 
+function medianNum(arr) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function computeHistoryInsights(entries) {
+  const timed = entries.filter((h) => h.sessionType !== 'conference' && h.actualEnd && h.scheduledEnd);
+  let earlyCount = 0;
+  let onTimeCount = 0;
+  let lateCount = 0;
+  let overCount = 0;
+  const drifts = [];
+  for (const h of timed) {
+    const dMin = (h.actualEnd - h.scheduledEnd) / 60000;
+    drifts.push(dMin);
+    if (dMin < -2) earlyCount++;
+    else if (dMin <= 2) onTimeCount++;
+    else if (dMin <= 8) lateCount++;
+    else overCount++;
+  }
+  const onTimePct = timed.length ? Math.round((onTimeCount / timed.length) * 100) : null;
+  const avgDriftMin = drifts.length ? Math.round(medianNum(drifts)) : null;
+
+  const buckets = new Map();
+  const pushBucket = (key, displayName, plannedMin, actualMin) => {
+    if (!buckets.has(key)) buckets.set(key, { name: displayName, planned: [], actual: [] });
+    const b = buckets.get(key);
+    b.planned.push(plannedMin);
+    b.actual.push(actualMin);
+  };
+
+  for (const h of entries) {
+    for (const a of h.activities || []) {
+      if (a.kind === 'presentation') {
+        if (a.skipped) continue;
+        if (a.talkPlannedMin > 0 && a.talkActualMs != null) {
+          pushBucket('__pres_talk', 'Talk', a.talkPlannedMin, a.talkActualMs / 60000);
+        }
+        if (a.qaPlannedMin > 0 && a.qaActualMs != null) {
+          pushBucket('__pres_qa', 'Q&A', a.qaPlannedMin, a.qaActualMs / 60000);
+        }
+      } else if (!a.fill && a.plannedMin > 0 && a.actualMs != null) {
+        const clean = (a.name || '').trim();
+        if (!clean) continue;
+        pushBucket(clean.toLowerCase(), clean, a.plannedMin, a.actualMs / 60000);
+      }
+    }
+  }
+
+  const activities = [...buckets.values()]
+    .filter((b) => b.actual.length >= 1)
+    .sort((a, b) => b.actual.length - a.actual.length)
+    .slice(0, 6)
+    .map((b) => {
+      const medPlanned = Math.round(medianNum(b.planned));
+      const medActual = Math.round(medianNum(b.actual));
+      return {
+        name: b.name,
+        count: b.actual.length,
+        medPlanned,
+        medActual,
+        delta: medActual - medPlanned,
+      };
+    });
+
+  return {
+    total: entries.length,
+    timedCount: timed.length,
+    earlyCount,
+    onTimeCount,
+    lateCount,
+    overCount,
+    onTimePct,
+    avgDriftMin,
+    activities,
+  };
+}
+
+function csvCell(val) {
+  const s = val == null ? '' : String(val);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function getFilteredHistory() {
+  return [...historyLog]
+    .filter((h) => {
+      if (historyFilter !== 'all') {
+        const type = h.sessionType || 'class';
+        if (type !== historyFilter) return false;
+      }
+      if (historyClassFilter !== 'all' && h.className !== historyClassFilter) return false;
+      return true;
+    })
+    .sort((a, b) => (b.actualStart || 0) - (a.actualStart || 0));
+}
+
+function exportHistoryCSV(entries) {
+  if (!entries.length) return;
+  const header = [
+    'Date', 'Class', 'Type', 'Actual Start', 'Actual End', 'Scheduled End', 'Drift (min)',
+    'Activity', 'Kind', 'Planned (min)', 'Actual (min)', 'Delta (min)',
+    'QA Planned (min)', 'QA Actual (min)', 'Skipped',
+  ];
+  const rows = [header.join(',')];
+  for (const h of entries) {
+    const dateStr = h.actualStart ? isoDateKey(new Date(h.actualStart)) : '';
+    const startStr = h.actualStart ? fmt12Date(new Date(h.actualStart)) : '';
+    const endStr = h.actualEnd ? fmt12Date(new Date(h.actualEnd)) : '';
+    const schedEndStr = h.scheduledEnd ? fmt12Date(new Date(h.scheduledEnd)) : '';
+    const driftMin = (h.sessionType !== 'conference' && h.actualEnd && h.scheduledEnd)
+      ? Math.round((h.actualEnd - h.scheduledEnd) / 60000)
+      : '';
+    const acts = (h.activities && h.activities.length) ? h.activities : [{ name: '', kind: 'activity' }];
+    for (const a of acts) {
+      if (a.kind === 'presentation') {
+        const talkAct = a.talkActualMs != null ? (a.talkActualMs / 60000).toFixed(1) : '';
+        const qaAct = a.qaActualMs != null ? (a.qaActualMs / 60000).toFixed(1) : '';
+        const delta = a.talkActualMs != null ? ((a.talkActualMs / 60000) - (a.talkPlannedMin || 0)).toFixed(1) : '';
+        rows.push([
+          dateStr, h.className, h.sessionType || 'presentations', startStr, endStr, schedEndStr, driftMin,
+          a.name, 'presentation', a.talkPlannedMin ?? '', talkAct, delta,
+          a.qaPlannedMin ?? '', qaAct, a.skipped ? 'yes' : 'no',
+        ].map(csvCell).join(','));
+      } else {
+        const actMin = a.actualMs != null ? (a.actualMs / 60000).toFixed(1) : '';
+        const planMin = a.fill ? 'Rest' : (a.plannedMin ?? '');
+        const delta = (!a.fill && a.actualMs != null && a.plannedMin != null)
+          ? ((a.actualMs / 60000) - a.plannedMin).toFixed(1)
+          : '';
+        rows.push([
+          dateStr, h.className, h.sessionType || 'class', startStr, endStr, schedEndStr, driftMin,
+          a.name, 'activity', planMin, actMin, delta, '', '', 'no',
+        ].map(csvCell).join(','));
+      }
+    }
+  }
+  const blob = new Blob([rows.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'class-timer-history.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast(`Exported ${entries.length} run${entries.length === 1 ? '' : 's'} to CSV`);
+}
+
 function renderHistory() {
   const body = $('#history-body');
-  if (!historyLog.length) {
-    body.innerHTML = '<p class="muted">No completed runs yet. A record is added automatically each time a class finishes.</p>';
+  const classNames = [...new Set(historyLog.map((h) => h.className).filter(Boolean))].sort();
+  if (historyClassFilter !== 'all' && !classNames.includes(historyClassFilter)) {
+    historyClassFilter = 'all';
+  }
+  const filtered = getFilteredHistory();
+
+  const toolbarHTML = `
+    <div class="hist-toolbar">
+      <div class="hist-filters">
+        <button class="btn xs ${historyFilter === 'all' ? 'accent-outline' : 'ghost'}" data-hfilter="all">All (${historyLog.length})</button>
+        <button class="btn xs ${historyFilter === 'class' ? 'accent-outline' : 'ghost'}" data-hfilter="class">Classes</button>
+        <button class="btn xs ${historyFilter === 'presentations' ? 'accent-outline' : 'ghost'}" data-hfilter="presentations">Presentations</button>
+        <button class="btn xs ${historyFilter === 'conference' ? 'accent-outline' : 'ghost'}" data-hfilter="conference">Conferences</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap">
+        ${classNames.length > 1 ? `
+          <select id="hist-class-filter" class="in" style="min-height:1.95rem;padding:0.2rem 0.55rem;font-size:0.8rem" aria-label="Filter history by class">
+            <option value="all" ${historyClassFilter === 'all' ? 'selected' : ''}>All classes</option>
+            ${classNames.map((cn) => `<option value="${esc(cn)}" ${historyClassFilter === cn ? 'selected' : ''}>${esc(cn)}</option>`).join('')}
+          </select>` : ''}
+        <button class="btn xs" data-action="export-csv" ${filtered.length ? '' : 'disabled'} title="Download filtered run history as CSV">Export CSV</button>
+      </div>
+    </div>`;
+
+  if (!filtered.length) {
+    body.innerHTML = toolbarHTML + '<p class="muted">No matching completed runs yet.</p>';
     return;
   }
-  const sorted = [...historyLog].sort((a, b) => (b.actualStart || 0) - (a.actualStart || 0));
-  body.innerHTML = sorted.map((h) => {
+
+  const ins = computeHistoryInsights(filtered);
+  const onTimeClass = ins.onTimePct == null ? '' : (ins.onTimePct >= 75 ? 'good' : (ins.onTimePct < 50 ? 'warn' : ''));
+  const driftSummary = ins.avgDriftMin == null
+    ? '—'
+    : (ins.avgDriftMin === 0 ? 'On time' : (ins.avgDriftMin > 0 ? `+${ins.avgDriftMin}m late` : `${Math.abs(ins.avgDriftMin)}m early`));
+  const driftSummaryClass = ins.avgDriftMin == null ? '' : (ins.avgDriftMin <= 1 ? 'good' : 'warn');
+
+  const insightsHTML = `
+    <div class="hist-insights">
+      <div class="hist-insights-head">
+        <span class="suggest-label">Pacing Summary</span>
+        <span class="hist-style-chip">${esc(barStyleLabel(resolvedBarStyle()))}</span>
+      </div>
+      <div class="insight-kpis">
+        <div class="insight-kpi">
+          <div class="insight-kpi-lbl">Completed Runs</div>
+          <div class="insight-kpi-val">${ins.total}</div>
+        </div>
+        <div class="insight-kpi">
+          <div class="insight-kpi-lbl">On-time (±2m)</div>
+          <div class="insight-kpi-val ${onTimeClass}">${ins.onTimePct != null ? ins.onTimePct + '%' : '—'}</div>
+        </div>
+        <div class="insight-kpi">
+          <div class="insight-kpi-lbl">Typical Finish</div>
+          <div class="insight-kpi-val ${driftSummaryClass}">${driftSummary}</div>
+        </div>
+      </div>
+      ${ins.timedCount > 0 ? `
+        <div class="insight-pace-wrap">
+          <div class="insight-pace-labels">
+            <span>Early (${ins.earlyCount}) · On-time (${ins.onTimeCount})</span>
+            <span>Late (${ins.lateCount + ins.overCount})</span>
+          </div>
+          <div class="insight-pace-bar" title="Distribution of finished classes: Early, On-time (±2m), Slightly late, Over">
+            ${ins.earlyCount ? `<div class="insight-pace-seg pace-early" style="flex:${ins.earlyCount}"><div class="insight-pace-fill"></div><canvas class="pace-canvas" aria-hidden="true"></canvas></div>` : ''}
+            ${ins.onTimeCount ? `<div class="insight-pace-seg pace-ontime" style="flex:${ins.onTimeCount}"><div class="insight-pace-fill"></div><canvas class="pace-canvas" aria-hidden="true"></canvas></div>` : ''}
+            ${ins.lateCount ? `<div class="insight-pace-seg pace-late" style="flex:${ins.lateCount}"><div class="insight-pace-fill"></div><canvas class="pace-canvas" aria-hidden="true"></canvas></div>` : ''}
+            ${ins.overCount ? `<div class="insight-pace-seg pace-over" style="flex:${ins.overCount}"><div class="insight-pace-fill"></div><canvas class="pace-canvas" aria-hidden="true"></canvas></div>` : ''}
+          </div>
+        </div>` : ''}
+      ${ins.activities.length ? `
+        <div class="suggest-label">Planned vs. Median Actual</div>
+        <div class="insight-grid">
+          ${ins.activities.map((a) => `
+            <div class="insight-row">
+              <span class="insight-row-name" title="${esc(a.name)}">${esc(a.name)} <span class="unit">(${a.count}×)</span></span>
+              <span class="insight-row-stat">${a.medPlanned}m → ${a.medActual}m <span class="${a.delta > 0 ? 'delta-over' : a.delta < 0 ? 'delta-under' : ''}">(${a.delta === 0 ? '±0m' : (a.delta > 0 ? '+' : '') + a.delta + 'm'})</span></span>
+            </div>`).join('')}
+        </div>` : ''}
+    </div>`;
+
+  body.innerHTML = toolbarHTML + insightsHTML + filtered.map((h) => {
     const driftMs = (h.actualEnd || 0) - (h.scheduledEnd || 0);
     const driftMinAbs = Math.abs(Math.round(driftMs / 60000));
     const driftClass = driftMinAbs < 1 ? '' : (driftMs > 0 ? 'behind' : 'ahead');
-    const driftLabel = driftMinAbs < 1 ? 'On time' : `${driftMinAbs} min ${driftMs > 0 ? 'behind' : 'ahead'}`;
+    const driftLabel = h.sessionType === 'conference'
+      ? 'Conference'
+      : (driftMinAbs < 1 ? 'On time' : `${driftMinAbs} min ${driftMs > 0 ? 'behind' : 'ahead'}`);
     const dateLabel = h.actualStart ? new Date(h.actualStart).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) : '—';
     const rangeLabel = h.actualStart && h.actualEnd
       ? `${fmt12Date(new Date(h.actualStart))} – ${fmt12Date(new Date(h.actualEnd))}`
       : '—';
-    const acts = h.activities.map((a) => {
+    const acts = (h.activities || []).map((a) => {
+      if (a.kind === 'presentation') {
+        if (a.skipped) {
+          return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}</span><span>Skipped</span></div>`;
+        }
+        const talkStr = a.talkActualMs != null ? fmtDur(a.talkActualMs) : '—';
+        const qaStr = a.qaActualMs != null ? fmtDur(a.qaActualMs) : '—';
+        return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}</span><span>Talk ${talkStr} / ${a.talkPlannedMin}m · Q&amp;A ${qaStr} / ${a.qaPlannedMin}m</span></div>`;
+      }
       const actualMin = a.actualMs != null ? Math.round(a.actualMs / 60000) : null;
       const deltaMin = actualMin != null ? actualMin - a.plannedMin : 0;
-      const deltaLabel = actualMin != null ? ` (${deltaMin > 0 ? '+' : ''}${deltaMin} min)` : '';
-      return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}</span><span>${a.plannedMin} min planned &rarr; ${actualMin != null ? actualMin + ' min' : '—'}${deltaLabel}</span></div>`;
+      const deltaLabel = actualMin != null && !a.fill ? ` (${deltaMin > 0 ? '+' : ''}${deltaMin} min)` : '';
+      return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}</span><span>${a.fill ? 'Rest' : a.plannedMin + ' min planned'} &rarr; ${actualMin != null ? actualMin + ' min' : '—'}${deltaLabel}</span></div>`;
     }).join('');
     return `
       <div class="hist-card" data-hist="${h.id}">
@@ -1350,6 +4662,154 @@ function renderHistory() {
         <div class="hist-acts">${acts}</div>
       </div>`;
   }).join('');
+  ensureBarShaderLoop();
+}
+
+/* ================= Ad-Hoc Quick Timer ================= */
+
+function qtRemainingMs(now = Date.now()) {
+  if (qt.running && qt.startedAt != null) return qt.remainingMs - (now - qt.startedAt);
+  return qt.remainingMs;
+}
+
+function openQuickTimer() {
+  qt.open = true;
+  renderQuickTimer();
+  $('#quick-timer-overlay')?.classList.remove('hidden');
+}
+
+function closeQuickTimer() {
+  qt.open = false;
+  $('#quick-timer-overlay')?.classList.add('hidden');
+  updateQuickTimerDynamic();
+}
+
+function qtStartPreset(min, label) {
+  const m = Math.max(1, Math.min(180, Number(min) || 5));
+  qt.totalMs = m * 60000;
+  qt.remainingMs = qt.totalMs;
+  qt.startedAt = Date.now();
+  qt.running = true;
+  qt.warned = false;
+  qt.beeped = false;
+  if (typeof label === 'string') qt.label = label.trim() || 'Quick Timer';
+  renderQuickTimer();
+  updateQuickTimerDynamic();
+}
+
+function qtTogglePause() {
+  if (qt.running) {
+    qt.remainingMs = qtRemainingMs();
+    qt.running = false;
+    qt.startedAt = null;
+  } else {
+    qt.startedAt = Date.now();
+    qt.running = true;
+  }
+  renderQuickTimer();
+  updateQuickTimerDynamic();
+}
+
+function qtAddMs(ms) {
+  const cur = qtRemainingMs();
+  const delta = cur + ms < 0 ? -cur : ms;
+  qt.remainingMs += delta;
+  if (delta > 0) {
+    qt.totalMs = Math.max(qt.totalMs, qtRemainingMs());
+    qt.beeped = false;
+    qt.warned = false;
+  }
+  updateQuickTimerDynamic();
+}
+
+function qtReset() {
+  qt.running = false;
+  qt.startedAt = null;
+  qt.remainingMs = qt.totalMs;
+  qt.warned = false;
+  qt.beeped = false;
+  renderQuickTimer();
+  updateQuickTimerDynamic();
+}
+
+function renderQuickTimer() {
+  const body = $('#qt-body');
+  if (!body) return;
+  const presets = [1, 2, 3, 5, 10, 15];
+  const activeMin = Math.round(qt.totalMs / 60000);
+  const toggleLabel = qt.running ? 'Pause' : (qt.remainingMs < qt.totalMs ? 'Resume' : 'Start');
+
+  body.innerHTML = `
+    <div class="qt-wrap">
+      <div class="qt-presets">
+        ${presets.map((m) => `
+          <button class="btn small ${activeMin === m && qt.running ? 'accent-outline' : ''}" data-qt-preset="${m}">${m}m</button>
+        `).join('')}
+      </div>
+      <div class="qt-custom-row">
+        <input id="qt-label-in" class="in" type="text" value="${esc(qt.label)}" placeholder="Label (Break, Pair-Share, Quiz…)" style="flex:1;min-width:10rem">
+        <input id="qt-min-in" class="in" type="number" min="1" max="180" value="${activeMin}" style="width:4.5rem" aria-label="Minutes">
+        <span class="unit">min</span>
+        <button class="btn small accent-outline" data-qt-action="custom-start">Start</button>
+      </div>
+      <div id="qt-big" class="qt-big"></div>
+      <div class="qt-bar-track">
+        <div id="qt-bar-fill" class="qt-bar-fill"></div>
+        <canvas id="qt-bar-canvas" class="qt-bar-canvas" aria-hidden="true"></canvas>
+      </div>
+      <div class="qt-controls">
+        <button class="btn small" data-qt-adj="-60000">−1m</button>
+        <button class="btn primary" data-qt-action="toggle">${toggleLabel}</button>
+        <button class="btn small" data-qt-adj="60000">+1m</button>
+        <button class="btn small ghost" data-qt-action="reset">Reset</button>
+      </div>
+      <p class="muted" style="margin:0;font-size:0.78rem">Runs independently of your class timer. Closing keeps it ticking in the background.</p>
+    </div>`;
+
+  updateQuickTimerDynamic();
+}
+
+function updateQuickTimerDynamic() {
+  const rem = qtRemainingMs();
+  const overdue = rem < 0;
+  const warnMs = qt.totalMs >= 120000 ? 30000 : Math.min(15000, qt.totalMs * 0.2);
+  const warning = qt.running && !overdue && rem <= warnMs;
+
+  if (qt.running && overdue && !qt.beeped) {
+    qt.beeped = true;
+    chime();
+    triggerVisualFlash('over', false);
+  }
+
+  const topBtn = $('#btn-quick-timer');
+  if (topBtn) {
+    topBtn.classList.toggle('qt-live', qt.running);
+    topBtn.title = qt.running
+      ? `Quick Timer (${qt.label}): ${overdue ? '+' : ''}${fmtDur(Math.abs(rem))} — click to view`
+      : 'Quick Timer (Q) — standalone break or exercise countdown';
+  }
+
+  if (!qt.open) return;
+  const big = $('#qt-big');
+  if (big) {
+    renderBigDur(big, Math.abs(rem), overdue ? '+' : '');
+    big.classList.toggle('over', overdue);
+    big.classList.toggle('warn', warning);
+  }
+  const fill = $('#qt-bar-fill');
+  if (fill) {
+    const pct = overdue ? 100 : Math.min(100, Math.max(0, ((qt.totalMs - rem) / Math.max(1, qt.totalMs)) * 100));
+    fill.style.width = pct.toFixed(1) + '%';
+    fill.classList.toggle('over', overdue);
+    fill.classList.toggle('warn', warning);
+    const qtCanvas = $('#qt-bar-canvas');
+    if (qtCanvas) {
+      qtCanvas.dataset.fillPct = (pct / 100).toFixed(4);
+      qtCanvas.dataset.state = overdue ? 'over' : (warning ? 'warn' : 'normal');
+      qtCanvas.dataset.paused = qt.running ? '0' : '1';
+      ensureBarShaderLoop();
+    }
+  }
 }
 
 function deleteHistoryEntry(id) {
@@ -1360,13 +4820,14 @@ function deleteHistoryEntry(id) {
   renderHistory();
 }
 
-/* ================= Import / export / reset ================= */
+/* ================= Import / Export / Reset ================= */
 
 function exportData() {
-  const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
+  const payload = { version: 2, config, history: historyLog };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'class-timer-config.json';
+  a.download = 'class-timer-data.json';
   a.click();
   URL.revokeObjectURL(a.href);
 }
@@ -1376,12 +4837,18 @@ function importData(file) {
   reader.onload = () => {
     try {
       const data = JSON.parse(reader.result);
-      if (!Array.isArray(data.activitySets) || !Array.isArray(data.classes)) {
+      // Supports both Gist full-backup shape ({ version, config, history })
+      // and legacy config-only export ({ activitySets, classes }).
+      const rawCfg = data.config && typeof data.config === 'object' ? data.config : data;
+      if (!Array.isArray(rawCfg.classes) && !Array.isArray(rawCfg.activitySets)) {
         throw new Error('bad shape');
       }
-      const okClasses = data.classes.every((c) => typeof c.start === 'string' && /^\d{1,2}:\d{2}$/.test(c.start));
-      if (!okClasses) throw new Error('bad class start time');
-      config = data;
+      if (Array.isArray(rawCfg.classes)) {
+        const okClasses = rawCfg.classes.every((c) => typeof c.start === 'string' && /^\d{1,2}:\d{2}$/.test(c.start));
+        if (!okClasses) throw new Error('bad class start time');
+      }
+      config = migrateConfig(rawCfg);
+      if (Array.isArray(data.history)) mergeHistory(data.history);
       markConfigChanged();
       runtime = { date: todayKey(), selected: null, byClass: {} };
       saveRuntime();
@@ -1389,7 +4856,7 @@ function importData(file) {
       renderChips();
       renderStage();
     } catch {
-      alert('That file is not a valid Class Timer export.');
+      alert('That file is not a valid Class Timer export or Gist backup.');
     }
   };
   reader.readAsText(file);
@@ -1397,10 +4864,11 @@ function importData(file) {
 
 function resetAllData() {
   const syncNote = sync.token ? ' This will also sync to any other connected computers.' : '';
-  if (!confirm(`Delete ALL classes, activity sets, and progress?${syncNote} This cannot be undone.`)) return;
+  if (!confirm(`Delete ALL classes, conferences, templates, and today's progress?${syncNote} This cannot be undone.`)) return;
   config = defaultConfig();
   runtime = { date: todayKey(), selected: null, byClass: {} };
   beeped.clear();
+  stopVoiceListening();
   markConfigChanged();
   saveRuntime();
   renderSettings();
@@ -1408,24 +4876,397 @@ function resetAllData() {
   renderStage();
 }
 
-/* ================= Top bar ================= */
+/* ================= Bar Styles, Daily Random & Shader Engine ================= */
+
+const BAR_STYLE_OPTIONS = [
+  { id: 'auto',     name: 'Daily Random', sub: 'Fresh style each day' },
+  { id: 'luminous', name: 'Luminous',     sub: 'Specular glass glow' },
+  { id: 'liquid',   name: 'Liquid',       sub: 'Organic wave edge' },
+  { id: 'grain',    name: 'Grain',        sub: 'Stippled noise fade' },
+  { id: 'bands',    name: 'Bands',        sub: 'Stepped light ribbons' },
+  { id: 'threads',  name: 'Threads',      sub: 'Luminous light fibers' },
+  { id: 'minimal',  name: 'Minimal',      sub: 'Quiet flat fill' },
+];
+const DAILY_BAR_POOL = ['luminous', 'liquid', 'grain', 'bands', 'threads'];
+const SHADER_BAR_STYLES = new Set(['liquid', 'grain', 'bands', 'threads']);
+const SWATCH_COLORS = {
+  liquid:  ['#2563eb', '#60a5fa'],
+  grain:   ['#7c3aed', '#c084fc'],
+  bands:   ['#475569', '#cbd5e1'],
+  threads: ['#9d174d', '#f472b6'],
+};
+
+function resolvedBarStyle(dateStr = isoDateKey()) {
+  if (prefs.barStyle && prefs.barStyle !== 'auto' && BAR_STYLE_OPTIONS.some((o) => o.id === prefs.barStyle)) {
+    return prefs.barStyle;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
+  const dayNum = m ? Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86400000) : 0;
+  const seed = Number(prefs.barStyleSeed) || 0;
+  // Coprime step (2 mod 5) ensures consecutive calendar days never repeat the same style.
+  const idx = (((dayNum * 2 + seed) % DAILY_BAR_POOL.length) + DAILY_BAR_POOL.length) % DAILY_BAR_POOL.length;
+  return DAILY_BAR_POOL[idx];
+}
+
+function barStyleLabel(id) {
+  return (BAR_STYLE_OPTIONS.find((o) => o.id === id) || {}).name || id;
+}
+
+function applyDisplayPrefs() {
+  const eff = resolvedBarStyle();
+  document.body.dataset.barStyle = eff;
+  document.body.classList.toggle('bar-is-shader', SHADER_BAR_STYLES.has(eff));
+  document.body.classList.toggle('no-aura', prefs.phaseAura === false);
+  document.body.classList.toggle('no-color-arc', prefs.colorArc === false);
+  ensureBarShaderLoop();
+}
+
+function drawBarShader(canvas, style, pct, c1, c2, time, paused) {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (!w || !h) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rw = Math.round(w * dpr);
+  const rh = Math.round(h * dpr);
+  if (canvas.width !== rw || canvas.height !== rh) {
+    canvas.width = rw;
+    canvas.height = rh;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  if (pct <= 0.001) {
+    ctx.restore();
+    return;
+  }
+  const xEnd = Math.max(6, Math.min(w, w * Math.min(1, pct)));
+  const t = paused ? 0 : time;
+
+  if (style === 'liquid') {
+    // Broad, silky rolling liquid swells scaled cleanly to bar height (looks lush
+    // on 28px settings swatches, 65px stage pills, and 120px fullscreen bars alike).
+    const waveAmp = Math.max(3.5, Math.min(h * 0.14, w * 0.06, 11));
+    const steps = 40;
+
+    const buildWavePath = (baseX, phaseA, phaseB, speedA, speedB, scaleA, scaleB) => {
+      const pts = [];
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const py = u * h;
+        const offset = Math.sin(u * Math.PI * 1.85 + t * speedA + phaseA) * waveAmp * scaleA
+                     + Math.cos(u * Math.PI * 3.1 - t * speedB + phaseB) * waveAmp * scaleB;
+        pts.push([Math.max(0, Math.min(w, baseX + offset)), py]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(pts[0][0], pts[0][1]);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
+        const my = (pts[i][1] + pts[i + 1][1]) * 0.5;
+        ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last[0], last[1]);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+    };
+
+    // Layer 1: soft translucent back-swell for fluid depth
+    ctx.save();
+    buildWavePath(xEnd + waveAmp * 0.28, 1.35, 0.6, 0.95, 0.65, 0.85, 0.22);
+    const backGrad = ctx.createLinearGradient(0, 0, xEnd + waveAmp * 1.4, 0);
+    backGrad.addColorStop(0, c1);
+    backGrad.addColorStop(0.7, c2);
+    backGrad.addColorStop(1, c2);
+    ctx.globalAlpha = 0.34;
+    ctx.fillStyle = backGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // Layer 2: main smooth velvety liquid body
+    ctx.save();
+    buildWavePath(xEnd, 0, 0, 1.35, 0.85, 0.82, 0.18);
+    const bodyGrad = ctx.createLinearGradient(0, 0, xEnd + waveAmp, 0);
+    bodyGrad.addColorStop(0, c1);
+    bodyGrad.addColorStop(0.68, c2);
+    bodyGrad.addColorStop(1, c2);
+    ctx.shadowColor = c2;
+    ctx.shadowBlur = Math.min(14, h * 0.22);
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+
+    // Layer 3: soft inner meniscus sheen + subtle rolling internal swell so even
+    // 100%-filled summary bars retain an unmistakable liquid fluid feel.
+    ctx.shadowBlur = 0;
+    ctx.clip();
+    if (pct >= 0.96) {
+      const innerX = w * (0.48 + 0.14 * Math.sin(t * 0.75));
+      ctx.save();
+      buildWavePath(innerX, 2.2, 1.1, 1.15, 0.75, 0.9, 0.25);
+      const innerGrad = ctx.createLinearGradient(Math.max(0, innerX - 36), 0, innerX + waveAmp, 0);
+      innerGrad.addColorStop(0, 'rgba(255,255,255,0)');
+      innerGrad.addColorStop(0.72, 'rgba(255,255,255,0.12)');
+      innerGrad.addColorStop(1, 'rgba(255,255,255,0.28)');
+      ctx.fillStyle = innerGrad;
+      ctx.fill();
+      ctx.restore();
+    }
+    const sheenW = Math.max(12, Math.min(34, xEnd * 0.45));
+    const sheen = ctx.createLinearGradient(Math.max(0, xEnd - sheenW), 0, xEnd + waveAmp, 0);
+    sheen.addColorStop(0, 'rgba(255,255,255,0)');
+    sheen.addColorStop(0.62, 'rgba(255,255,255,0.16)');
+    sheen.addColorStop(1, 'rgba(255,255,255,0.44)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(0, 0, w, h);
+
+    const topSheen = ctx.createLinearGradient(0, 0, 0, h);
+    topSheen.addColorStop(0, 'rgba(255,255,255,0.2)');
+    topSheen.addColorStop(0.32, 'rgba(255,255,255,0)');
+    topSheen.addColorStop(1, 'rgba(0,0,0,0.18)');
+    ctx.fillStyle = topSheen;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  } else if (style === 'grain') {
+    const fadeW = Math.min(34, Math.max(14, w * 0.16));
+    const grad = ctx.createLinearGradient(0, 0, xEnd + fadeW * 0.4, 0);
+    grad.addColorStop(0, c1);
+    grad.addColorStop(0.78, c2);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, Math.min(w, xEnd + fadeW * 0.4), h);
+
+    const step = w > 180 ? 3 : 2.5;
+    const cols = Math.floor(Math.min(w, xEnd + fadeW) / step);
+    const rows = Math.floor(h / step);
+    const phaseTick = Math.floor(t * 7);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const px = c * step;
+        const py = r * step;
+        const dist = (px - (xEnd - fadeW * 0.5)) / fadeW;
+        const hash = Math.sin(c * 12.9898 + r * 78.233 + (dist > 0 ? phaseTick * 0.7 : 0)) * 43758.5453;
+        const rnd = hash - Math.floor(hash);
+        if (dist < 0) {
+          if (rnd > 0.55) {
+            ctx.fillStyle = rnd > 0.88 ? 'rgba(255,255,255,0.4)' : 'rgba(255,255,255,0.15)';
+            ctx.fillRect(px, py, 1.8, 1.8);
+          }
+        } else if (dist < 1.15) {
+          const prob = Math.max(0, 1 - dist * 0.92);
+          if (rnd < prob * 0.72) {
+            ctx.fillStyle = rnd < prob * 0.28 ? '#ffffff' : c2;
+            ctx.globalAlpha = prob * 0.94;
+            ctx.fillRect(px, py, 2, 2);
+            ctx.globalAlpha = 1;
+          }
+        }
+      }
+    }
+  } else if (style === 'bands') {
+    const count = h < 34 ? 4 : 6;
+    const bh = h / count;
+    const amp = h < 34 ? 5 : 10;
+    for (let i = 0; i < count; i++) {
+      const offset = Math.sin(t * 1.9 + i * 1.35) * amp + (i % 2 === 0 ? amp * 0.35 : -amp * 0.35);
+      const bw = Math.max(8, Math.min(w, xEnd + offset));
+      const g = ctx.createLinearGradient(0, 0, bw, 0);
+      g.addColorStop(0, c1);
+      g.addColorStop(0.84, c2);
+      g.addColorStop(1, '#ffffff');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, i * bh + 0.5, bw, Math.max(1, bh - 1));
+    }
+  } else if (style === 'threads') {
+    const count = Math.max(8, Math.min(24, Math.floor(h / 2.6)));
+    const th = h / count;
+    const amp = h < 34 ? 5 : 10;
+    for (let i = 0; i < count; i++) {
+      const jitter = Math.sin(i * 4.7 + t * 2.8) * amp + Math.cos(i * 2.1 - t * 1.7) * (amp * 0.6);
+      const tw = Math.max(6, Math.min(w, xEnd + jitter));
+      const g = ctx.createLinearGradient(0, 0, tw, 0);
+      g.addColorStop(0, c1);
+      g.addColorStop(0.75, c2);
+      g.addColorStop(1, '#ffffff');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, i * th + 0.35, tw, Math.max(1.1, th - 1));
+    }
+  }
+  ctx.restore();
+}
+
+let barShaderRaf = null;
+let barShaderTime = 0;
+let barShaderLastTs = 0;
+const prefersReducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function getSegColors(el) {
+  const cs = getComputedStyle(el);
+  const c1 = cs.getPropertyValue('--seg-c1').trim() || '#6366f1';
+  const c2 = cs.getPropertyValue('--seg-c2').trim() || '#22d3ee';
+  return [c1, c2];
+}
+
+function paintBarShaders(ts) {
+  barShaderRaf = null;
+  if (document.visibilityState === 'hidden') {
+    barShaderLastTs = 0;
+    return;
+  }
+  const dt = barShaderLastTs ? Math.min(0.05, (ts - barShaderLastTs) / 1000) : 0;
+  barShaderLastTs = ts;
+  const reduced = prefersReducedMotion();
+  if (!reduced) barShaderTime += dt;
+
+  const effStyle = document.body.dataset.barStyle || resolvedBarStyle();
+  const isShader = SHADER_BAR_STYLES.has(effStyle);
+  let needNextFrame = false;
+
+  // 1. Stage active segment(s) & completed session summary bar
+  document.querySelectorAll('#stage .seg-canvas').forEach((canvas) => {
+    const parent = canvas.parentElement;
+    const isCur = parent && parent.classList.contains('current');
+    const isDoneSummary = Boolean(parent && parent.classList.contains('done') && parent.closest('.done'));
+    if (isShader && (isCur || isDoneSummary)) {
+      const pct = isDoneSummary ? 1 : (Number(parent.dataset.fillPct) || 0);
+      const paused = (isCur && parent.dataset.paused === '1') || reduced;
+      const [c1, c2] = getSegColors(parent);
+      drawBarShader(canvas, effStyle, pct, c1, c2, barShaderTime, paused);
+      if (!paused && pct > 0.001) needNextFrame = true;
+    } else if (canvas.width > 0 && canvas.height > 0) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  });
+
+  // 2. Quick Timer modal bar
+  const qtCanvas = $('#qt-bar-canvas');
+  if (qtCanvas && qt.open) {
+    if (isShader) {
+      const pct = Number(qtCanvas.dataset.fillPct) || 0;
+      const paused = qtCanvas.dataset.paused === '1' || reduced;
+      const st = qtCanvas.dataset.state || 'normal';
+      const [c1, c2] = st === 'over' ? ['#e11d48', '#fb7185'] : st === 'warn' ? ['#ea580c', '#fbbf24'] : ['#6366f1', '#22d3ee'];
+      drawBarShader(qtCanvas, effStyle, pct, c1, c2, barShaderTime, paused);
+      if (!paused && pct > 0.001) needNextFrame = true;
+    } else if (qtCanvas.width > 0 && qtCanvas.height > 0) {
+      const ctx = qtCanvas.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, qtCanvas.width, qtCanvas.height);
+    }
+  }
+
+  // 3. Run History Insights summary pacing bar while History overlay is open
+  const historyOpen = $('#history-overlay') && !$('#history-overlay').classList.contains('hidden');
+  if (historyOpen) {
+    document.querySelectorAll('#history-body .pace-canvas').forEach((canvas) => {
+      if (isShader) {
+        const [c1, c2] = getSegColors(canvas.parentElement);
+        drawBarShader(canvas, effStyle, 1, c1, c2, barShaderTime, reduced);
+        if (!reduced) needNextFrame = true;
+      } else if (canvas.width > 0 && canvas.height > 0) {
+        canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    });
+  }
+
+  // 4. Setup -> Display live mini-swatches while Settings panel is open
+  const settingsOpen = $('#settings-overlay') && !$('#settings-overlay').classList.contains('hidden');
+  if (settingsOpen) {
+    document.querySelectorAll('#bar-style-picker canvas[data-swatch-style]').forEach((canvas) => {
+      const st = canvas.dataset.swatchStyle;
+      const [c1, c2] = SWATCH_COLORS[st] || ['#6366f1', '#22d3ee'];
+      drawBarShader(canvas, st, 0.58, c1, c2, barShaderTime, reduced);
+      if (!reduced) needNextFrame = true;
+    });
+  }
+
+  if (needNextFrame) {
+    barShaderRaf = requestAnimationFrame(paintBarShaders);
+  } else {
+    barShaderLastTs = 0;
+  }
+}
+
+function ensureBarShaderLoop() {
+  if (barShaderRaf != null) return;
+  const effStyle = document.body.dataset.barStyle || resolvedBarStyle();
+  const settingsOpen = $('#settings-overlay') && !$('#settings-overlay').classList.contains('hidden');
+  const historyOpen = $('#history-overlay') && !$('#history-overlay').classList.contains('hidden');
+  if (!SHADER_BAR_STYLES.has(effStyle) && !settingsOpen) {
+    // Clear any leftover canvas pixels once when switching from a shader to CSS style
+    document.querySelectorAll('.seg-canvas, #qt-bar-canvas, .pace-canvas').forEach((c) => {
+      if (c.width > 0 && c.height > 0) c.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+    });
+    return;
+  }
+  if (!SHADER_BAR_STYLES.has(effStyle) && historyOpen && !settingsOpen) return;
+  barShaderRaf = requestAnimationFrame(paintBarShaders);
+}
+
+function renderBarStylePicker() {
+  const picker = $('#bar-style-picker');
+  const todayPill = $('#bar-style-today');
+  if (!picker) return;
+
+  const selected = prefs.barStyle || 'auto';
+  const eff = resolvedBarStyle();
+  if (todayPill) {
+    todayPill.innerHTML = selected === 'auto'
+      ? `Today: <strong>${esc(barStyleLabel(eff))}</strong> <button type="button" class="btn xs ghost" id="btn-reroll-style" title="Pick a different style for today">↻ Try another</button>`
+      : '';
+    $('#btn-reroll-style')?.addEventListener('click', () => {
+      prefs.barStyleSeed = ((Number(prefs.barStyleSeed) || 0) + 1) % DAILY_BAR_POOL.length;
+      savePrefs();
+      applyDisplayPrefs();
+      renderBarStylePicker();
+      broadcastDisplayState(true);
+      showToast(`Today's bar style: ${barStyleLabel(resolvedBarStyle())}`);
+    });
+  }
+
+  picker.innerHTML = BAR_STYLE_OPTIONS.map((opt) => {
+    const isActive = selected === opt.id;
+    let swatchHTML = '';
+    if (opt.id === 'auto') {
+      swatchHTML = `<div class="style-swatch style-swatch-auto">✦ ${esc(barStyleLabel(eff))}</div>`;
+    } else if (SHADER_BAR_STYLES.has(opt.id)) {
+      swatchHTML = `<div class="style-swatch"><canvas data-swatch-style="${opt.id}" aria-hidden="true"></canvas></div>`;
+    } else {
+      swatchHTML = `<div class="style-swatch style-swatch-${opt.id}"></div>`;
+    }
+    return `
+      <button type="button" class="style-opt ${isActive ? 'active' : ''}" data-bar-opt="${opt.id}" role="radio" aria-checked="${isActive}">
+        ${swatchHTML}
+        <span class="style-opt-name">${esc(opt.name)}</span>
+        <span class="style-opt-sub">${esc(opt.sub)}</span>
+      </button>`;
+  }).join('');
+
+  ensureBarShaderLoop();
+}
+
+/* ================= Top Bar & Theme ================= */
 
 function updateSoundButton() {
-  $('#btn-sound').textContent = prefs.sound ? '🔔' : '🔕';
+  const btn = $('#btn-sound');
+  if (btn) btn.innerHTML = prefs.sound ? ICO.bell : ICO.bellOff;
 }
 
 function applyTheme() {
   document.documentElement.classList.toggle('light', prefs.theme === 'light');
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = prefs.theme === 'light' ? '#eef1f7' : '#0b1020';
+  if (meta) meta.content = prefs.theme === 'light' ? '#edf1f8' : '#070a12';
   const btn = $('#btn-theme');
-  if (btn) btn.textContent = prefs.theme === 'light' ? '🌙' : '☀️';
+  if (btn) btn.innerHTML = prefs.theme === 'light' ? ICO.moon : ICO.sun;
 }
 
 function setTheme(theme) {
   prefs.theme = theme;
   savePrefs();
   applyTheme();
+  broadcastDisplayState(true);
 }
 
 function toggleFullscreen() {
@@ -1436,7 +5277,116 @@ function toggleFullscreen() {
 /* ================= Init ================= */
 
 function init() {
-  $('#btn-settings').addEventListener('click', openSettings);
+  applyTheme();
+  applyDisplayPrefs();
+  document.body.classList.toggle('dim-fs', prefs.dimFs);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') ensureBarShaderLoop();
+  });
+
+  // Register installable PWA service worker for offline reliability
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  // Pop-out clean display window mode
+  if (IS_DISPLAY) {
+    document.body.classList.add('display-mode');
+    document.title = 'Class Timer · Display';
+    if (displayChannel) {
+      displayChannel.onmessage = (e) => {
+        if (e.data && e.data.type === 'state') renderDisplayMirror(e.data);
+        else if (e.data && e.data.type === 'flash') triggerVisualFlash(e.data.kind, false);
+      };
+      displayChannel.postMessage({ type: 'hello' });
+    }
+    $('#stage').innerHTML = `<section class="card onboarding"><h2>Audience / Projector Display</h2><p>Connected — waiting for the main Class Timer window…</p></section>`;
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'f' || e.key === 'F') toggleFullscreen();
+    });
+    ensureWakeLock();
+    return;
+  }
+
+  // Controller window responds to display window "hello"
+  if (displayChannel) {
+    displayChannel.onmessage = (e) => {
+      if (e.data && e.data.type === 'hello') broadcastDisplayState(true);
+    };
+  }
+
+  // Auto-detect offline/online state and flush queued Gist edits on reconnect
+  window.addEventListener('offline', () => {
+    updateSyncIndicators();
+    renderSyncPanel();
+  });
+  window.addEventListener('online', () => {
+    updateSyncIndicators();
+    renderSyncPanel();
+    if (isSyncConnected()) {
+      if (hasPendingPush && sync.token) {
+        pushToGist({ notify: true });
+      } else {
+        maybePull({ forceCooldown: true });
+      }
+    }
+  });
+
+  $('#btn-sync-top')?.addEventListener('click', () => {
+    if (!isSyncConnected() || syncStatus.state === 'error') {
+      openSettings({ focusSync: true });
+    } else {
+      manualSyncNow();
+    }
+  });
+  $('#btn-quick-timer')?.addEventListener('click', () => {
+    if (qt.open) closeQuickTimer();
+    else openQuickTimer();
+  });
+  $('#btn-close-qt')?.addEventListener('click', closeQuickTimer);
+  $('#quick-timer-overlay')?.addEventListener('click', (e) => {
+    if (e.target === $('#quick-timer-overlay')) closeQuickTimer();
+  });
+  $('#qt-body')?.addEventListener('click', (e) => {
+    const presetBtn = e.target.closest('[data-qt-preset]');
+    if (presetBtn) {
+      const lbl = $('#qt-label-in')?.value ?? qt.label;
+      qtStartPreset(Number(presetBtn.dataset.qtPreset), lbl);
+      return;
+    }
+    const adjBtn = e.target.closest('[data-qt-adj]');
+    if (adjBtn) {
+      qtAddMs(Number(adjBtn.dataset.qtAdj));
+      return;
+    }
+    const actBtn = e.target.closest('[data-qt-action]');
+    if (!actBtn) return;
+    const act = actBtn.dataset.qtAction;
+    if (act === 'custom-start') {
+      const m = Number($('#qt-min-in')?.value) || 5;
+      const lbl = $('#qt-label-in')?.value ?? 'Quick Timer';
+      qtStartPreset(m, lbl);
+    } else if (act === 'toggle') {
+      qtTogglePause();
+    } else if (act === 'reset') {
+      qtReset();
+    }
+  });
+  $('#qt-body')?.addEventListener('input', (e) => {
+    if (e.target.id === 'qt-label-in') {
+      qt.label = e.target.value;
+    }
+  });
+  $('#qt-body')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.target.id === 'qt-min-in' || e.target.id === 'qt-label-in')) {
+      e.preventDefault();
+      const m = Number($('#qt-min-in')?.value) || 5;
+      const lbl = $('#qt-label-in')?.value ?? 'Quick Timer';
+      qtStartPreset(m, lbl);
+    }
+  });
+  $('#btn-popout')?.addEventListener('click', openDisplayWindow);
+  $('#btn-settings').addEventListener('click', () => openSettings());
   $('#btn-close-settings').addEventListener('click', closeSettings);
   $('#settings-overlay').addEventListener('click', (e) => {
     if (e.target === $('#settings-overlay')) closeSettings();
@@ -1450,19 +5400,41 @@ function init() {
     if (e.target === $('#history-overlay')) closeHistory();
   });
   $('#history-body').addEventListener('click', (e) => {
+    const fBtn = e.target.closest('[data-hfilter]');
+    if (fBtn) {
+      historyFilter = fBtn.dataset.hfilter;
+      renderHistory();
+      return;
+    }
+    if (e.target.closest('[data-action="export-csv"]')) {
+      exportHistoryCSV(getFilteredHistory());
+      return;
+    }
     const btn = e.target.closest('[data-action="del-history"]');
     if (!btn) return;
     deleteHistoryEntry(btn.closest('[data-hist]').dataset.hist);
   });
+  $('#history-body').addEventListener('change', (e) => {
+    if (e.target.id === 'hist-class-filter') {
+      historyClassFilter = e.target.value || 'all';
+      renderHistory();
+    }
+  });
+
   $('#btn-add-set').addEventListener('click', () => {
-    config.activitySets.push({ id: uid(), name: 'New set', activities: [{ id: uid(), name: 'New activity', min: 10 }] });
+    config.activitySets.push({ id: uid(), name: 'New template', activities: [{ id: uid(), name: 'New activity', min: 10, fill: false }] });
     refreshAfterConfigChange({ structural: true });
   });
   $('#btn-add-class').addEventListener('click', () => {
-    const fallback = config.activitySets[0];
-    config.classes.push({ id: uid(), name: 'New class', start: '09:00', durationMin: null, setId: fallback ? fallback.id : '' });
+    config.classes.push({ id: uid(), name: 'New class', start: '09:00', durationMin: 60, setId: '', plan: defaultClassPlan() });
     refreshAfterConfigChange({ structural: true });
   });
+  $('#btn-add-conference').addEventListener('click', () => {
+    const conf = defaultConference(`Senior Conference ${config.conferences.length + 1}`);
+    config.conferences.push(conf);
+    refreshAfterConfigChange({ structural: true });
+  });
+
   $('#btn-export').addEventListener('click', exportData);
   $('#import-file').addEventListener('change', (e) => {
     if (e.target.files[0]) importData(e.target.files[0]);
@@ -1480,13 +5452,52 @@ function init() {
     setTheme(prefs.theme === 'light' ? 'dark' : 'light');
   });
   document.addEventListener('fullscreenchange', () => {
-    document.body.classList.toggle('fs', !!document.fullscreenElement);
+    const isFs = !!document.fullscreenElement;
+    document.body.classList.toggle('fs', isFs);
+    const fsBtn = $('#btn-fullscreen');
+    if (fsBtn) fsBtn.innerHTML = isFs ? ICO.fsExit : ICO.fsEnter;
   });
 
   const optAwake = $('#opt-keep-awake');
   const optDim = $('#opt-dim-fs');
+  const optWarn = $('#opt-warn-chime');
+  const optFlash = $('#opt-visual-flash');
+  const optAura = $('#opt-phase-aura');
+  const optColorArc = $('#opt-color-arc');
   optAwake.checked = prefs.keepAwake;
   optDim.checked = prefs.dimFs;
+  optWarn.checked = prefs.warnChime;
+  if (optFlash) optFlash.checked = prefs.visualFlash !== false;
+  if (optAura) optAura.checked = prefs.phaseAura !== false;
+  if (optColorArc) optColorArc.checked = prefs.colorArc !== false;
+
+  $('#bar-style-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-bar-opt]');
+    if (!btn) return;
+    prefs.barStyle = btn.dataset.barOpt;
+    savePrefs();
+    applyDisplayPrefs();
+    renderBarStylePicker();
+    broadcastDisplayState(true);
+    const label = prefs.barStyle === 'auto'
+      ? `Daily Random (today: ${barStyleLabel(resolvedBarStyle())})`
+      : barStyleLabel(prefs.barStyle);
+    showToast(`Progress bar style: ${label}`);
+  });
+
+  optAura?.addEventListener('change', () => {
+    prefs.phaseAura = optAura.checked;
+    savePrefs();
+    applyDisplayPrefs();
+    broadcastDisplayState(true);
+  });
+  optColorArc?.addEventListener('change', () => {
+    prefs.colorArc = optColorArc.checked;
+    savePrefs();
+    applyDisplayPrefs();
+    broadcastDisplayState(true);
+  });
+
   optAwake.addEventListener('change', () => {
     prefs.keepAwake = optAwake.checked;
     savePrefs();
@@ -1498,33 +5509,83 @@ function init() {
     savePrefs();
     document.body.classList.toggle('dim-fs', prefs.dimFs);
   });
+  optWarn.addEventListener('change', () => {
+    prefs.warnChime = optWarn.checked;
+    savePrefs();
+    if (prefs.warnChime) warnChime();
+  });
+  optFlash?.addEventListener('change', () => {
+    prefs.visualFlash = optFlash.checked;
+    savePrefs();
+    if (prefs.visualFlash) triggerVisualFlash('warn');
+  });
 
   $('#class-chips').addEventListener('click', (e) => {
-    const chip = e.target.closest('[data-class]');
+    const chip = e.target.closest('[data-session]');
     if (!chip) return;
-    runtime.selected = chip.dataset.class;
+    stopVoiceListening();
+    inlineIntroEdit = false;
+    plannerDateKey = 'default';
+    pasteBoxOpen = false;
+    selectedApplyTargets.clear();
+    runtime.selected = chip.dataset.session;
     saveRuntime();
     renderChips();
     renderStage();
   });
 
-  // Shortcuts: Space / → / N / PageDown = next activity (presenter-remote
-  // friendly), ← / PageUp = back, F = fullscreen, D = toggle theme,
-  // 1-9 = add that many minutes to the current activity, Shift+1-9 =
-  // subtract instead. Matched on e.code (physical digit-row/numpad key) so
-  // it works the same regardless of keyboard layout or what Shift produces.
   document.addEventListener('keydown', (e) => {
-    if (!$('#settings-overlay').classList.contains('hidden')) return;
+    if (!$('#settings-overlay').classList.contains('hidden')) {
+      if (e.key === 'Escape') closeSettings();
+      return;
+    }
+    if (!$('#history-overlay').classList.contains('hidden')) {
+      if (e.key === 'Escape') closeHistory();
+      return;
+    }
+    if (!$('#quick-timer-overlay').classList.contains('hidden')) {
+      if (e.key === 'Escape') {
+        closeQuickTimer();
+      } else if ((e.key === 'q' || e.key === 'Q') && !e.target.closest('input, select, textarea') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        closeQuickTimer();
+      }
+      return;
+    }
     if (e.target.closest('input, select, textarea')) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+
     const k = e.key;
     const onButton = !!e.target.closest('button');
+    if (k === 'Escape') {
+      const sess = currentSession();
+      const rt = sess && rtFor(sess.id);
+      if (restartArmedId) disarmRestart();
+      else if (rt && rt.graceEndAt) cancelGrace();
+      else if (plannerOpen) { plannerOpen = false; pasteBoxOpen = false; flushPendingSync(false); renderStage(); }
+      return;
+    }
     if ((k === ' ' && !onButton) || ['n', 'N', 'ArrowRight', 'PageDown'].includes(k)) {
       e.preventDefault();
-      nextActivity();
+      nextStep();
     } else if (k === 'ArrowLeft' || k === 'PageUp') {
       e.preventDefault();
-      prevActivity();
+      prevStep();
+    } else if (k === 'k' || k === 'K' || k === 'Pause') {
+      e.preventDefault();
+      togglePause();
+    } else if (k === 'q' || k === 'Q') {
+      e.preventDefault();
+      if (qt.open) closeQuickTimer();
+      else openQuickTimer();
+    } else if (k === 'p' || k === 'P') {
+      e.preventDefault();
+      plannerOpen = !plannerOpen;
+      if (!plannerOpen) {
+        pasteBoxOpen = false;
+        flushPendingSync(false);
+      }
+      renderStage();
     } else if (k === 'f' || k === 'F') {
       toggleFullscreen();
     } else if (k === 'd' || k === 'D') {
@@ -1539,21 +5600,27 @@ function init() {
     }
   });
 
-  // Browsers require a user gesture before audio / wake lock.
-  document.addEventListener('click', () => {
+  document.addEventListener('click', (e) => {
+    if (restartArmedId && !e.target.closest('#btn-restart')) disarmRestart();
     ensureWakeLock();
     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   });
 
   sanitizeRuntime();
-  applyTheme();
-  document.body.classList.toggle('dim-fs', prefs.dimFs);
   updateSoundButton();
+  updateSyncIndicators();
   renderChips();
   renderStage();
   ensureWakeLock();
-  maybePull();
+  maybePull({ forceCooldown: true });
   setInterval(tick, 250);
+  // Gentle background check every 60s when idle so a tablet/laptop left open
+  // picks up plans saved from home automatically.
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && !plannerOpen && !inlineIntroEdit && !hasPendingPush) {
+      maybePull();
+    }
+  }, 60000);
 }
 
 init();
