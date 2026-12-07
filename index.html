@@ -36,7 +36,7 @@
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
       </button>
       <button id="btn-theme" class="icon-btn" title="Toggle light / dark (D)" aria-label="Toggle theme"></button>
-      <button id="btn-sound" class="icon-btn" title="Toggle warning &amp; end chimes" aria-label="Toggle sound"></button>
+      <button id="btn-sound" class="icon-btn" title="Toggle warning &amp; end chimes (M)" aria-label="Toggle sound"></button>
       <button id="btn-fullscreen" class="icon-btn" title="Toggle fullscreen (F)" aria-label="Toggle fullscreen">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
       </button>
@@ -52,71 +52,162 @@
 
   <main id="stage"></main>
 
-  <footer class="hint">Space / → / N&nbsp;=&nbsp;Next · ←&nbsp;=&nbsp;Back · K&nbsp;=&nbsp;Pause · P&nbsp;=&nbsp;Plan · Q&nbsp;=&nbsp;Quick Timer · 1-9&nbsp;/&nbsp;Shift+1-9&nbsp;=&nbsp;±min · F&nbsp;=&nbsp;Fullscreen · D&nbsp;=&nbsp;Theme · Tap bar to jump</footer>
+  <footer class="hint">
+    <span><kbd>Space</kbd> Start / Pause</span>
+    <span class="hint-sep" aria-hidden="true">·</span>
+    <span><kbd>←</kbd> <kbd>→</kbd> Back / Next</span>
+    <span class="hint-sep" aria-hidden="true">·</span>
+    <span><kbd>=</kbd> <kbd>−</kbd> ±1m</span>
+    <span class="hint-sep" aria-hidden="true">·</span>
+    <button type="button" id="btn-shortcuts" class="hint-btn" title="View all keyboard shortcuts (?)"><kbd>?</kbd> All shortcuts</button>
+  </footer>
 
   <div id="settings-overlay" class="overlay hidden">
-    <div class="panel" role="dialog" aria-modal="true" aria-label="Setup">
+    <div class="panel panel-setup" role="dialog" aria-modal="true" aria-label="Setup">
       <div class="panel-head">
-        <h2>Setup</h2>
-        <button id="btn-close-settings" class="icon-btn" title="Close">✕</button>
+        <div class="panel-head-title">
+          <h2>Setup</h2>
+          <div class="setup-tabs" id="setup-tabs" role="tablist" aria-label="Setup sections">
+            <button type="button" class="setup-tab active" data-stab="schedule" role="tab" aria-selected="true">Schedule</button>
+            <button type="button" class="setup-tab" data-stab="display" role="tab" aria-selected="false">Display</button>
+            <button type="button" class="setup-tab" data-stab="templates" role="tab" aria-selected="false">Templates</button>
+            <button type="button" class="setup-tab" data-stab="sync" role="tab" aria-selected="false">Sync &amp; Data</button>
+          </div>
+        </div>
+        <button id="btn-close-settings" class="icon-btn" title="Close" aria-label="Close Setup">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <div class="panel-body" id="panel-body">
-        <section>
-          <h3>Classes</h3>
-          <p class="muted">Schedule your recurring classes. Edit each class's daily plan directly on the main screen with <strong>Plan</strong> — no separate activity set required.</p>
-          <div class="classes-header">
-            <span>Name</span><span>Start</span><span>Duration</span><span>Plan mode</span><span></span>
-          </div>
-          <div id="classes-list"></div>
-          <button id="btn-add-class" class="btn small">+ New class</button>
-        </section>
-
-        <section>
-          <h3>Senior Conferences</h3>
-          <p class="muted">Standalone presentation sessions (defaults to 20 min talk + 5 min Q&amp;A) with advisor intro notes and hands-free auto-start.</p>
-          <div id="conferences-list"></div>
-          <button id="btn-add-conference" class="btn small">+ New conference</button>
-        </section>
-
-        <section>
-          <h3>Saved Templates</h3>
-          <p class="muted">Optional reusable activity templates you can load into any class from Quick Plan.</p>
-          <div id="sets-list"></div>
-          <button id="btn-add-set" class="btn small">+ New template</button>
-        </section>
-
-        <section>
-          <h3>Display</h3>
-          <div class="display-group">
-            <div class="display-group-head">
-              <span class="display-group-label">Progress bar style</span>
-              <span id="bar-style-today" class="display-today-pill"></span>
+        <!-- Tab 1: Schedule (Classes & Senior Conferences) -->
+        <div class="setup-pane" data-spane="schedule">
+          <section>
+            <div class="sec-head">
+              <div>
+                <h3>Classes</h3>
+                <p class="muted">Schedule your recurring classes. Edit daily plans right on the stage with <strong>Plan</strong>.</p>
+              </div>
+              <button id="btn-add-class" class="btn xs accent-outline">+ New class</button>
             </div>
-            <div id="bar-style-picker" class="style-picker" role="radiogroup" aria-label="Progress bar style"></div>
-          </div>
-          <label class="check"><input type="checkbox" id="opt-phase-aura"> Adaptive ambient glow behind the stage (shifts with Q&amp;A, warning, and overdue)</label>
-          <label class="check"><input type="checkbox" id="opt-color-arc"> Color-coded tonal segments across the progress bar</label>
-          <label class="check"><input type="checkbox" id="opt-keep-awake"> Keep screen on while the app is open</label>
-          <label class="check"><input type="checkbox" id="opt-dim-fs"> Dim the screen in fullscreen</label>
-          <label class="check"><input type="checkbox" id="opt-warn-chime"> Play a soft warning tone before Talk / Q&amp;A ends</label>
-          <label class="check"><input type="checkbox" id="opt-visual-flash"> Flash screen border on warning &amp; time-up signals (ideal when muted)</label>
-        </section>
+            <div id="classes-list"></div>
+          </section>
 
-        <section id="section-sync">
-          <h3>Sync across home, laptop &amp; tablet</h3>
-          <p class="muted">Plan classes, presentations, and conferences at home, then pick them up automatically on your laptop or tablet via your GitHub Gist. Paste your token for two-way sync, or paste just a Gist URL for read-only pickup on a classroom computer.</p>
-          <div id="sync-panel"></div>
-        </section>
+          <section>
+            <div class="sec-head">
+              <div>
+                <h3>Senior Conferences</h3>
+                <p class="muted">Standalone presentation sessions (20m talk + 5m Q&amp;A) with advisor intro notes and hands-free auto-start.</p>
+              </div>
+              <button id="btn-add-conference" class="btn xs">+ New conference</button>
+            </div>
+            <div id="conferences-list"></div>
+          </section>
+        </div>
 
-        <section>
-          <h3>Data</h3>
-          <div class="data-row">
-            <button id="btn-export" class="btn small">Export JSON</button>
-            <label class="btn small file-btn">Import JSON<input id="import-file" type="file" accept="application/json,.json" hidden></label>
-            <button id="btn-reset-data" class="btn small danger">Reset all data</button>
-          </div>
-          <p class="muted">Settings live in this browser (plus your GitHub Gist when Sync is connected).</p>
-        </section>
+        <!-- Tab 2: Display (Bar Styles + Visuals + Screen & Alerts Switches) -->
+        <div class="setup-pane hidden" data-spane="display">
+          <section>
+            <div class="display-group">
+              <div class="display-group-head">
+                <div>
+                  <h3 style="margin-bottom:0.15rem">Progress Bar Style</h3>
+                  <p class="muted" style="margin:0">Applies to live class bars, completed summaries, Quick Timer, and Pop-Out Display.</p>
+                </div>
+                <span id="bar-style-today" class="display-today-pill"></span>
+              </div>
+              <div id="bar-style-picker" class="style-picker" role="radiogroup" aria-label="Progress bar style"></div>
+            </div>
+          </section>
+
+          <section>
+            <h3>Visuals</h3>
+            <div class="toggle-list">
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Adaptive phase aura</span>
+                  <span class="toggle-sub">Subtle ambient glow behind the stage shifts with Q&amp;A, warning, and overdue</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-phase-aura"><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Color-coded timeline arc</span>
+                  <span class="toggle-sub">Give consecutive activities distinct tonal gradients on the progress bar</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-color-arc"><span class="switch-track"></span></span>
+              </label>
+            </div>
+          </section>
+
+          <section>
+            <h3>Screen &amp; Alerts</h3>
+            <div class="toggle-list">
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Keep screen awake</span>
+                  <span class="toggle-sub">Prevent tablet or laptop display from sleeping while Class Timer is open</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-keep-awake"><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Dim screen in fullscreen</span>
+                  <span class="toggle-sub">Lower overall brightness for dark lecture halls</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-dim-fs"><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Pre-end warning chime</span>
+                  <span class="toggle-sub">Play a gentle chime before Talk or Q&amp;A reaches 0:00</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-warn-chime"><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Visual border flash</span>
+                  <span class="toggle-sub">Sweep the stage border on warnings and time-up cues (ideal when muted)</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-visual-flash"><span class="switch-track"></span></span>
+              </label>
+            </div>
+          </section>
+        </div>
+
+        <!-- Tab 3: Saved Templates -->
+        <div class="setup-pane hidden" data-spane="templates">
+          <section>
+            <div class="sec-head">
+              <div>
+                <h3>Saved Templates</h3>
+                <p class="muted">Reusable activity sets you can load into any class from Quick Plan → Quick Fill.</p>
+              </div>
+              <button id="btn-add-set" class="btn xs accent-outline">+ New template</button>
+            </div>
+            <div id="sets-list"></div>
+          </section>
+        </div>
+
+        <!-- Tab 4: Sync & Data -->
+        <div class="setup-pane hidden" data-spane="sync">
+          <section id="section-sync">
+            <h3>GitHub Gist Sync</h3>
+            <p class="muted">Plan at home and pick up automatically on your laptop or tablet. Paste a token for two-way sync, or paste just a Gist URL for safe read-only pickup on a classroom PC.</p>
+            <div id="sync-panel"></div>
+          </section>
+
+          <section>
+            <h3>Backup &amp; Local Storage</h3>
+            <p class="muted" id="data-summary">Settings live in this browser (plus your GitHub Gist when Sync is connected).</p>
+            <div class="data-card">
+              <div class="data-row" style="margin-bottom:0">
+                <button id="btn-export" class="btn small">Export JSON</button>
+                <label class="btn small file-btn">Import JSON<input id="import-file" type="file" accept="application/json,.json" hidden></label>
+                <button id="btn-reset-data" class="btn small danger" style="margin-left:auto">Reset all data</button>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   </div>
@@ -124,8 +215,10 @@
   <div id="history-overlay" class="overlay hidden">
     <div class="panel" role="dialog" aria-modal="true" aria-label="History">
       <div class="panel-head">
-        <h2>Run history</h2>
-        <button id="btn-close-history" class="icon-btn" title="Close">✕</button>
+        <h2>Run History</h2>
+        <button id="btn-close-history" class="icon-btn" title="Close" aria-label="Close Run History">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <div class="panel-body" id="history-body"></div>
     </div>
@@ -135,9 +228,52 @@
     <div class="panel qt-panel" role="dialog" aria-modal="true" aria-label="Quick Timer">
       <div class="panel-head">
         <h2>Quick Timer</h2>
-        <button id="btn-close-qt" class="icon-btn" title="Close (keeps running in background)">✕</button>
+        <button id="btn-close-qt" class="icon-btn" title="Close (keeps running in background)" aria-label="Close Quick Timer">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <div class="panel-body" id="qt-body"></div>
+    </div>
+  </div>
+
+  <div id="shortcuts-overlay" class="overlay hidden">
+    <div class="panel shortcuts-panel" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+      <div class="panel-head">
+        <h2>Keyboard Shortcuts</h2>
+        <button id="btn-close-shortcuts" class="icon-btn" title="Close (Esc)" aria-label="Close Keyboard Shortcuts">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="panel-body">
+        <div class="shortcuts-grid">
+          <div class="shortcuts-col">
+            <div class="shortcuts-group">
+              <h3>Timer Control</h3>
+              <div class="shortcut-row"><span>Start / Pause / Resume</span><span class="shortcut-keys"><kbd>Space</kbd><span class="unit">or</span><kbd>P</kbd></span></div>
+              <div class="shortcut-row"><span>Next activity / phase</span><span class="shortcut-keys"><kbd>→</kbd><span class="unit">/</span><kbd>PgDn</kbd></span></div>
+              <div class="shortcut-row"><span>Previous activity / phase</span><span class="shortcut-keys"><kbd>←</kbd><span class="unit">/</span><kbd>PgUp</kbd></span></div>
+            </div>
+
+            <div class="shortcuts-group">
+              <h3>Adjust Time</h3>
+              <div class="shortcut-row"><span>Add / subtract 1 min</span><span class="shortcut-keys"><kbd>=</kbd><kbd>−</kbd></span></div>
+              <div class="shortcut-row"><span>Add / subtract 5 min</span><span class="shortcut-keys"><kbd>Shift</kbd><kbd>=</kbd><span class="unit">/</span><kbd>−</kbd></span></div>
+              <div class="shortcut-row"><span>Jump to any segment</span><span class="shortcut-keys"><span class="unit">Tap progress bar</span></span></div>
+            </div>
+          </div>
+
+          <div class="shortcuts-group">
+            <h3>Courses &amp; Views</h3>
+            <div class="shortcut-row"><span>Switch course</span><span class="shortcut-keys"><kbd>1</kbd><span class="unit">–</span><kbd>9</kbd></span></div>
+            <div class="shortcut-row"><span>Edit Plan</span><span class="shortcut-keys"><kbd>E</kbd></span></div>
+            <div class="shortcut-row"><span>Quick Timer</span><span class="shortcut-keys"><kbd>Q</kbd></span></div>
+            <div class="shortcut-row"><span>Fullscreen</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
+            <div class="shortcut-row"><span>Mute / Unmute chimes</span><span class="shortcut-keys"><kbd>M</kbd></span></div>
+            <div class="shortcut-row"><span>Light / Dark theme</span><span class="shortcut-keys"><kbd>D</kbd></span></div>
+            <div class="shortcut-row"><span>Shortcuts / Close</span><span class="shortcut-keys"><kbd>?</kbd><kbd>Esc</kbd></span></div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
