@@ -6094,12 +6094,12 @@ function resetAllData(e) {
 /* ================= Bar Styles, Daily Random & Shader Engine ================= */
 
 const BAR_STYLE_OPTIONS = [
-  { id: 'auto',     name: 'Daily Random', sub: 'Fresh style each day' },
-  { id: 'luminous', name: 'Luminous',     sub: 'Specular glass glow' },
-  { id: 'liquid',   name: 'Liquid',       sub: 'Organic wave edge' },
-  { id: 'grain',    name: 'Grain',        sub: 'Stippled noise fade' },
-  { id: 'bands',    name: 'Bands',        sub: 'Stepped light ribbons' },
-  { id: 'threads',  name: 'Threads',      sub: 'Luminous light fibers' },
+  { id: 'auto',     name: 'Daily Random', sub: 'Fresh calm style each day' },
+  { id: 'luminous', name: 'Luminous',     sub: 'Soft frosted glass' },
+  { id: 'liquid',   name: 'Liquid',       sub: 'Gentle rolling wave' },
+  { id: 'grain',    name: 'Grain',        sub: 'Frosted mist fade' },
+  { id: 'bands',    name: 'Bands',        sub: 'Calm layered ribbons' },
+  { id: 'threads',  name: 'Threads',      sub: 'Soft brushed silk' },
   { id: 'minimal',  name: 'Minimal',      sub: 'Quiet flat fill' },
 ];
 const DAILY_BAR_POOL = ['luminous', 'liquid', 'grain', 'bands', 'threads'];
@@ -6245,69 +6245,148 @@ function drawBarShader(canvas, style, pct, c1, c2, time, paused) {
     ctx.fillRect(0, 0, w, h);
     ctx.restore();
   } else if (style === 'grain') {
-    const fadeW = Math.min(34, Math.max(14, w * 0.16));
-    const grad = ctx.createLinearGradient(0, 0, xEnd + fadeW * 0.4, 0);
+    // Calm, stationary frosted-mist grain (zero flickering static) with a
+    // soft feathered edge and gentle, barely-perceptible breathing sheen.
+    const fadeW = Math.min(42, Math.max(18, w * 0.18));
+    const fillRight = pct >= 0.96 ? w : Math.min(w, xEnd + fadeW * 0.45);
+    const grad = ctx.createLinearGradient(0, 0, fillRight, 0);
     grad.addColorStop(0, c1);
-    grad.addColorStop(0.78, c2);
-    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    grad.addColorStop(pct >= 0.96 ? 1 : 0.72, c2);
+    if (pct < 0.96) grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = 0.9;
     ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, Math.min(w, xEnd + fadeW * 0.4), h);
+    ctx.fillRect(0, 0, fillRight, h);
+    ctx.globalAlpha = 1;
 
-    const step = w > 180 ? 3 : 2.5;
-    const cols = Math.floor(Math.min(w, xEnd + fadeW) / step);
+    // Subtle glass top-to-bottom depth matching Liquid
+    const depth = ctx.createLinearGradient(0, 0, 0, h);
+    depth.addColorStop(0, 'rgba(255,255,255,0.14)');
+    depth.addColorStop(0.35, 'rgba(255,255,255,0)');
+    depth.addColorStop(1, 'rgba(0,0,0,0.16)');
+    ctx.fillStyle = depth;
+    ctx.fillRect(0, 0, pct >= 0.96 ? w : Math.min(w, xEnd), h);
+
+    // Deterministic stationary frosted stipple (no frantic random frame jumps)
+    const step = w > 180 ? 3.5 : 3;
+    const cols = Math.floor(Math.min(w, pct >= 0.96 ? w : xEnd + fadeW) / step);
     const rows = Math.floor(h / step);
-    const phaseTick = Math.floor(t * 7);
+    const breathe = 0.88 + 0.12 * Math.sin(t * 0.55);
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const px = c * step;
         const py = r * step;
-        const dist = (px - (xEnd - fadeW * 0.5)) / fadeW;
-        const hash = Math.sin(c * 12.9898 + r * 78.233 + (dist > 0 ? phaseTick * 0.7 : 0)) * 43758.5453;
+        const hash = Math.sin(c * 12.9898 + r * 78.233) * 43758.5453;
         const rnd = hash - Math.floor(hash);
-        if (dist < 0) {
-          if (rnd > 0.55) {
-            ctx.fillStyle = rnd > 0.88 ? 'rgba(255,255,255,0.4)' : 'rgba(255,255,255,0.15)';
-            ctx.fillRect(px, py, 1.8, 1.8);
+        if (pct >= 0.96) {
+          if (rnd > 0.62) {
+            ctx.fillStyle = rnd > 0.9 ? 'rgba(255,255,255,0.15)' : 'rgba(255,255,255,0.07)';
+            ctx.fillRect(px, py, 1.5, 1.5);
           }
-        } else if (dist < 1.15) {
-          const prob = Math.max(0, 1 - dist * 0.92);
-          if (rnd < prob * 0.72) {
-            ctx.fillStyle = rnd < prob * 0.28 ? '#ffffff' : c2;
-            ctx.globalAlpha = prob * 0.94;
-            ctx.fillRect(px, py, 2, 2);
-            ctx.globalAlpha = 1;
+        } else {
+          const dist = (px - (xEnd - fadeW * 0.55)) / fadeW;
+          if (dist < 0) {
+            if (rnd > 0.64) {
+              ctx.fillStyle = rnd > 0.9 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)';
+              ctx.fillRect(px, py, 1.5, 1.5);
+            }
+          } else if (dist < 1.05) {
+            const prob = Math.max(0, 1 - dist * 0.95);
+            if (rnd < prob * 0.55) {
+              ctx.fillStyle = rnd < prob * 0.2 ? 'rgba(255,255,255,0.55)' : c2;
+              ctx.globalAlpha = prob * 0.52 * breathe;
+              ctx.fillRect(px, py, 1.7, 1.7);
+              ctx.globalAlpha = 1;
+            }
           }
         }
       }
     }
   } else if (style === 'bands') {
-    const count = h < 34 ? 4 : 6;
+    // Calm, softly layered horizontal ribbons drifting at a meditative pace
+    // without harsh dark gaps or bright strobing white caps.
+    const count = h < 34 ? 4 : 5;
     const bh = h / count;
-    const amp = h < 34 ? 5 : 10;
+    const amp = Math.min(5, Math.max(2, h * 0.08));
+
+    // Soft continuous backdrop so ribbons never create jarring dark stripes
+    const baseGrad = ctx.createLinearGradient(0, 0, Math.min(w, xEnd + amp), 0);
+    baseGrad.addColorStop(0, c1);
+    baseGrad.addColorStop(0.85, c2);
+    baseGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = 0.42;
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, pct >= 0.96 ? w : Math.min(w, xEnd + amp * 0.6), h);
+    ctx.globalAlpha = 1;
+
     for (let i = 0; i < count; i++) {
-      const offset = Math.sin(t * 1.9 + i * 1.35) * amp + (i % 2 === 0 ? amp * 0.35 : -amp * 0.35);
-      const bw = Math.max(8, Math.min(w, xEnd + offset));
+      const slowWave = Math.sin(t * 0.45 + i * 1.15) * amp;
+      const stagger = ((i % 2 === 0 ? 1 : -1) * amp * 0.35);
+      const bw = pct >= 0.96 ? w : Math.max(8, Math.min(w, xEnd + slowWave + stagger));
       const g = ctx.createLinearGradient(0, 0, bw, 0);
       g.addColorStop(0, c1);
-      g.addColorStop(0.84, c2);
-      g.addColorStop(1, '#ffffff');
+      g.addColorStop(0.76, c2);
+      g.addColorStop(1, pct >= 0.96 ? c2 : 'rgba(255,255,255,0.22)');
+      ctx.globalAlpha = 0.72 + (i % 2 === 0 ? 0.14 : 0.04);
       ctx.fillStyle = g;
-      ctx.fillRect(0, i * bh + 0.5, bw, Math.max(1, bh - 1));
+      ctx.fillRect(0, i * bh + 0.5, bw, Math.max(1, bh - 0.8));
+
+      // Delicate translucent sheen inside each band (visible even at 100%)
+      if (pct >= 0.96) {
+        const shimmerX = w * (0.45 + 0.22 * Math.sin(t * 0.38 + i * 1.25));
+        const sg = ctx.createLinearGradient(shimmerX - 48, 0, shimmerX + 48, 0);
+        sg.addColorStop(0, 'rgba(255,255,255,0)');
+        sg.addColorStop(0.5, 'rgba(255,255,255,0.1)');
+        sg.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = sg;
+        ctx.fillRect(0, i * bh + 0.5, w, Math.max(1, bh - 0.8));
+      }
     }
+    ctx.globalAlpha = 1;
+    const topSheen = ctx.createLinearGradient(0, 0, 0, h);
+    topSheen.addColorStop(0, 'rgba(255,255,255,0.14)');
+    topSheen.addColorStop(0.32, 'rgba(255,255,255,0)');
+    topSheen.addColorStop(1, 'rgba(0,0,0,0.16)');
+    ctx.fillStyle = topSheen;
+    ctx.fillRect(0, 0, pct >= 0.96 ? w : Math.min(w, xEnd + amp), h);
   } else if (style === 'threads') {
-    const count = Math.max(8, Math.min(24, Math.floor(h / 2.6)));
+    // Calm brushed-silk optical fibers resting over a velvety translucent base,
+    // swaying slowly with soft feathery tips (zero rapid neon jitter).
+    const amp = Math.min(5, Math.max(2, h * 0.075));
+    const baseW = pct >= 0.96 ? w : Math.min(w, xEnd + amp * 0.4);
+    const baseGrad = ctx.createLinearGradient(0, 0, Math.max(8, baseW), 0);
+    baseGrad.addColorStop(0, c1);
+    baseGrad.addColorStop(0.82, c2);
+    baseGrad.addColorStop(1, pct >= 0.96 ? c2 : 'rgba(0,0,0,0)');
+    ctx.globalAlpha = 0.72;
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, baseW, h);
+    ctx.globalAlpha = 1;
+
+    const count = Math.max(7, Math.min(16, Math.floor(h / 4.2)));
     const th = h / count;
-    const amp = h < 34 ? 5 : 10;
     for (let i = 0; i < count; i++) {
-      const jitter = Math.sin(i * 4.7 + t * 2.8) * amp + Math.cos(i * 2.1 - t * 1.7) * (amp * 0.6);
-      const tw = Math.max(6, Math.min(w, xEnd + jitter));
+      const sway = Math.sin(i * 2.1 + t * 0.5) * amp + Math.cos(i * 1.3 - t * 0.32) * (amp * 0.35);
+      const tw = pct >= 0.96 ? w : Math.max(6, Math.min(w, xEnd + sway));
+      const y = i * th + th * 0.5;
       const g = ctx.createLinearGradient(0, 0, tw, 0);
-      g.addColorStop(0, c1);
-      g.addColorStop(0.75, c2);
-      g.addColorStop(1, '#ffffff');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, i * th + 0.35, tw, Math.max(1.1, th - 1));
+      g.addColorStop(0, 'rgba(255,255,255,0.03)');
+      g.addColorStop(0.68, 'rgba(255,255,255,0.13)');
+      g.addColorStop(1, pct >= 0.96 ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.26)');
+      ctx.strokeStyle = g;
+      ctx.lineWidth = Math.max(1, Math.min(1.8, th * 0.38));
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(tw, y);
+      ctx.stroke();
     }
+
+    const topSheen = ctx.createLinearGradient(0, 0, 0, h);
+    topSheen.addColorStop(0, 'rgba(255,255,255,0.15)');
+    topSheen.addColorStop(0.32, 'rgba(255,255,255,0)');
+    topSheen.addColorStop(1, 'rgba(0,0,0,0.16)');
+    ctx.fillStyle = topSheen;
+    ctx.fillRect(0, 0, baseW, h);
   }
   ctx.restore();
 }
