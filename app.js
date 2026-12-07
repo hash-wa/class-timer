@@ -465,6 +465,8 @@ let prefs = Object.assign(
     visualFlash: true,
     barStyle: 'auto',
     barStyleSeed: 0,
+    barSpeed: 'calm',
+    barPalette: 'aurora',
     phaseAura: true,
     colorArc: true,
     theme: 'dark',
@@ -1721,6 +1723,8 @@ function broadcastDisplayState(force = false) {
     type: 'state',
     theme: prefs.theme,
     barStyle: resolvedBarStyle(),
+    barSpeed: prefs.barSpeed || 'calm',
+    barPalette: resolvedBarPalette().id,
     phaseAura: prefs.phaseAura !== false,
     colorArc: prefs.colorArc !== false,
     payload,
@@ -1735,6 +1739,11 @@ function renderDisplayMirror(msg) {
   if (msg.barStyle) {
     document.body.dataset.barStyle = msg.barStyle;
     document.body.classList.toggle('bar-is-shader', SHADER_BAR_STYLES.has(msg.barStyle));
+  }
+  if (msg.barSpeed) prefs.barSpeed = msg.barSpeed;
+  if (msg.barPalette) {
+    prefs.barPalette = msg.barPalette;
+    applyBarPaletteVars(resolvedBarPalette());
   }
   if (typeof msg.phaseAura === 'boolean') {
     document.body.classList.toggle('no-aura', !msg.phaseAura);
@@ -6104,12 +6113,107 @@ const BAR_STYLE_OPTIONS = [
 ];
 const DAILY_BAR_POOL = ['luminous', 'liquid', 'grain', 'bands', 'threads'];
 const SHADER_BAR_STYLES = new Set(['liquid', 'grain', 'bands', 'threads']);
-const SWATCH_COLORS = {
-  liquid:  ['#2563eb', '#60a5fa'],
-  grain:   ['#7c3aed', '#c084fc'],
-  bands:   ['#475569', '#cbd5e1'],
-  threads: ['#9d174d', '#f472b6'],
-};
+const BAR_SPEED_OPTIONS = [
+  { id: 'still',  label: 'Still',  mult: 0 },
+  { id: 'slow',   label: 'Slow',   mult: 0.45 },
+  { id: 'calm',   label: 'Calm',   mult: 1.0 },
+  { id: 'lively', label: 'Lively', mult: 2.1 },
+];
+const BAR_PALETTE_OPTIONS = [
+  {
+    id: 'aurora',
+    name: 'Aurora',
+    sub: 'Indigo · Sky · Teal',
+    tones: [
+      ['#6366f1', '#818cf8', 'rgba(99, 102, 241, 0.28)'],
+      ['#8b5cf6', '#38bdf8', 'rgba(56, 189, 248, 0.3)'],
+      ['#06b6d4', '#34d399', 'rgba(52, 211, 153, 0.26)'],
+      ['#3b82f6', '#a855f7', 'rgba(139, 92, 246, 0.28)'],
+    ],
+    uniform: ['#6366f1', '#22d3ee', 'rgba(99, 102, 241, 0.28)'],
+  },
+  {
+    id: 'ocean',
+    name: 'Ocean',
+    sub: 'Cobalt · Aqua · Mist',
+    tones: [
+      ['#1d4ed8', '#60a5fa', 'rgba(59, 130, 246, 0.28)'],
+      ['#0284c7', '#38bdf8', 'rgba(56, 189, 248, 0.28)'],
+      ['#0891b2', '#2dd4bf', 'rgba(45, 212, 191, 0.26)'],
+      ['#0369a1', '#818cf8', 'rgba(96, 165, 250, 0.26)'],
+    ],
+    uniform: ['#0284c7', '#38bdf8', 'rgba(56, 189, 248, 0.28)'],
+  },
+  {
+    id: 'forest',
+    name: 'Forest',
+    sub: 'Pine · Sage · Mint',
+    tones: [
+      ['#047857', '#34d399', 'rgba(52, 211, 153, 0.26)'],
+      ['#0f766e', '#2dd4bf', 'rgba(45, 212, 191, 0.26)'],
+      ['#15803d', '#4ade80', 'rgba(74, 222, 128, 0.24)'],
+      ['#0d9488', '#5eead4', 'rgba(94, 234, 212, 0.24)'],
+    ],
+    uniform: ['#059669', '#34d399', 'rgba(52, 211, 153, 0.26)'],
+  },
+  {
+    id: 'sunset',
+    name: 'Sunset',
+    sub: 'Coral · Amber · Warm',
+    tones: [
+      ['#c2410c', '#fb923c', 'rgba(251, 146, 60, 0.28)'],
+      ['#d97706', '#fbbf24', 'rgba(251, 191, 36, 0.26)'],
+      ['#be123c', '#fb7185', 'rgba(251, 113, 133, 0.26)'],
+      ['#b45309', '#f59e0b', 'rgba(245, 158, 11, 0.26)'],
+    ],
+    uniform: ['#ea580c', '#fb923c', 'rgba(251, 146, 60, 0.28)'],
+  },
+  {
+    id: 'berry',
+    name: 'Berry',
+    sub: 'Plum · Rose · Orchid',
+    tones: [
+      ['#7e22ce', '#c084fc', 'rgba(192, 132, 252, 0.28)'],
+      ['#9d174d', '#f472b6', 'rgba(244, 114, 182, 0.26)'],
+      ['#6d28d9', '#a78bfa', 'rgba(167, 139, 250, 0.26)'],
+      ['#be185d', '#fb7185', 'rgba(244, 114, 182, 0.26)'],
+    ],
+    uniform: ['#9333ea', '#f472b6', 'rgba(192, 132, 252, 0.28)'],
+  },
+  {
+    id: 'slate',
+    name: 'Slate',
+    sub: 'Quiet monochrome',
+    tones: [
+      ['#475569', '#94a3b8', 'rgba(148, 163, 184, 0.22)'],
+      ['#334155', '#cbd5e1', 'rgba(203, 213, 225, 0.2)'],
+      ['#52525b', '#a1a1aa', 'rgba(161, 161, 170, 0.2)'],
+      ['#3f3f46', '#d4d4d8', 'rgba(212, 212, 216, 0.2)'],
+    ],
+    uniform: ['#475569', '#cbd5e1', 'rgba(148, 163, 184, 0.22)'],
+  },
+];
+
+function resolvedBarSpeed() {
+  return BAR_SPEED_OPTIONS.find((o) => o.id === prefs.barSpeed) || BAR_SPEED_OPTIONS[2];
+}
+
+function resolvedBarPalette() {
+  return BAR_PALETTE_OPTIONS.find((p) => p.id === prefs.barPalette) || BAR_PALETTE_OPTIONS[0];
+}
+
+function applyBarPaletteVars(pal) {
+  const s = document.body.style;
+  pal.tones.forEach((t, i) => {
+    s.setProperty(`--pal-t${i}-a`, t[0]);
+    s.setProperty(`--pal-t${i}-b`, t[1]);
+    s.setProperty(`--pal-t${i}-g`, t[2]);
+  });
+  s.setProperty('--pal-u-a', pal.uniform[0]);
+  s.setProperty('--pal-u-b', pal.uniform[1]);
+  s.setProperty('--pal-u-g', pal.uniform[2]);
+  document.body.dataset.barPalette = pal.id;
+}
 
 function resolvedBarStyle(dateStr = isoDateKey()) {
   if (prefs.barStyle && prefs.barStyle !== 'auto' && BAR_STYLE_OPTIONS.some((o) => o.id === prefs.barStyle)) {
@@ -6130,6 +6234,8 @@ function barStyleLabel(id) {
 function applyDisplayPrefs() {
   const eff = resolvedBarStyle();
   document.body.dataset.barStyle = eff;
+  document.body.dataset.barSpeed = resolvedBarSpeed().id;
+  applyBarPaletteVars(resolvedBarPalette());
   document.body.classList.toggle('bar-is-shader', SHADER_BAR_STYLES.has(eff));
   document.body.classList.toggle('no-aura', prefs.phaseAura === false);
   document.body.classList.toggle('no-color-arc', prefs.colorArc === false);
@@ -6412,10 +6518,13 @@ function paintBarShaders(ts) {
   const dt = barShaderLastTs ? Math.min(0.05, (ts - barShaderLastTs) / 1000) : 0;
   barShaderLastTs = ts;
   const reduced = prefersReducedMotion();
-  if (!reduced) barShaderTime += dt;
+  const speedOpt = resolvedBarSpeed();
+  const isStill = reduced || speedOpt.mult === 0;
+  if (!isStill) barShaderTime += dt * speedOpt.mult;
 
   const effStyle = document.body.dataset.barStyle || resolvedBarStyle();
   const isShader = SHADER_BAR_STYLES.has(effStyle);
+  const activePal = resolvedBarPalette();
   let needNextFrame = false;
 
   // 1. Stage active segment(s) & completed session summary bar
@@ -6425,7 +6534,7 @@ function paintBarShaders(ts) {
     const isDoneSummary = Boolean(parent && parent.classList.contains('done') && parent.closest('.done'));
     if (isShader && (isCur || isDoneSummary)) {
       const pct = isDoneSummary ? 1 : (Number(parent.dataset.fillPct) || 0);
-      const paused = (isCur && parent.dataset.paused === '1') || reduced;
+      const paused = (isCur && parent.dataset.paused === '1') || isStill;
       const [c1, c2] = getSegColors(parent);
       drawBarShader(canvas, effStyle, pct, c1, c2, barShaderTime, paused);
       if (!paused && pct > 0.001) needNextFrame = true;
@@ -6440,9 +6549,13 @@ function paintBarShaders(ts) {
   if (qtCanvas && qt.open) {
     if (isShader) {
       const pct = Number(qtCanvas.dataset.fillPct) || 0;
-      const paused = qtCanvas.dataset.paused === '1' || reduced;
+      const paused = qtCanvas.dataset.paused === '1' || isStill;
       const st = qtCanvas.dataset.state || 'normal';
-      const [c1, c2] = st === 'over' ? ['#e11d48', '#fb7185'] : st === 'warn' ? ['#ea580c', '#fbbf24'] : ['#6366f1', '#22d3ee'];
+      const [c1, c2] = st === 'over'
+        ? ['#e11d48', '#fb7185']
+        : st === 'warn'
+          ? ['#ea580c', '#fbbf24']
+          : [activePal.uniform[0], activePal.uniform[1]];
       drawBarShader(qtCanvas, effStyle, pct, c1, c2, barShaderTime, paused);
       if (!paused && pct > 0.001) needNextFrame = true;
     } else if (qtCanvas.width > 0 && qtCanvas.height > 0) {
@@ -6457,8 +6570,8 @@ function paintBarShaders(ts) {
     document.querySelectorAll('#history-body .pace-canvas').forEach((canvas) => {
       if (isShader) {
         const [c1, c2] = getSegColors(canvas.parentElement);
-        drawBarShader(canvas, effStyle, 1, c1, c2, barShaderTime, reduced);
-        if (!reduced) needNextFrame = true;
+        drawBarShader(canvas, effStyle, 1, c1, c2, barShaderTime, isStill);
+        if (!isStill) needNextFrame = true;
       } else if (canvas.width > 0 && canvas.height > 0) {
         canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
       }
@@ -6468,11 +6581,13 @@ function paintBarShaders(ts) {
   // 4. Setup -> Display live mini-swatches while Settings panel is open
   const settingsOpen = $('#settings-overlay') && !$('#settings-overlay').classList.contains('hidden');
   if (settingsOpen) {
+    const swatchToneIdx = { liquid: 0, grain: 1, bands: 2, threads: 3 };
     document.querySelectorAll('#bar-style-picker canvas[data-swatch-style]').forEach((canvas) => {
       const st = canvas.dataset.swatchStyle;
-      const [c1, c2] = SWATCH_COLORS[st] || ['#6366f1', '#22d3ee'];
-      drawBarShader(canvas, st, 0.58, c1, c2, barShaderTime, reduced);
-      if (!reduced) needNextFrame = true;
+      const tIdx = swatchToneIdx[st] ?? 0;
+      const tone = activePal.tones[tIdx] || activePal.uniform;
+      drawBarShader(canvas, st, 0.58, tone[0], tone[1], barShaderTime, isStill);
+      if (!isStill) needNextFrame = true;
     });
   }
 
@@ -6538,7 +6653,33 @@ function renderBarStylePicker() {
       </button>`;
   }).join('');
 
+  renderBarSpeedPicker();
+  renderBarPalettePicker();
   ensureBarShaderLoop();
+}
+
+function renderBarSpeedPicker() {
+  const el = $('#bar-speed-picker');
+  if (!el) return;
+  const cur = resolvedBarSpeed().id;
+  el.innerHTML = BAR_SPEED_OPTIONS.map((opt) => `
+    <button type="button" class="speed-opt ${cur === opt.id ? 'active' : ''}" data-bar-speed="${opt.id}" role="radio" aria-checked="${cur === opt.id}">
+      ${esc(opt.label)}
+    </button>`).join('');
+}
+
+function renderBarPalettePicker() {
+  const el = $('#bar-palette-picker');
+  if (!el) return;
+  const cur = resolvedBarPalette().id;
+  el.innerHTML = BAR_PALETTE_OPTIONS.map((pal) => `
+    <button type="button" class="palette-opt ${cur === pal.id ? 'active' : ''}" data-bar-palette="${pal.id}" role="radio" aria-checked="${cur === pal.id}">
+      <div class="palette-strip">
+        ${pal.tones.map((t) => `<span class="palette-chip" style="background:linear-gradient(135deg,${t[0]},${t[1]})"></span>`).join('')}
+      </div>
+      <span class="palette-name">${esc(pal.name)}</span>
+      <span class="palette-sub">${esc(pal.sub)}</span>
+    </button>`).join('');
 }
 
 /* ================= Top Bar & Theme ================= */
@@ -6835,6 +6976,28 @@ function init() {
       ? `Daily Random (today: ${barStyleLabel(resolvedBarStyle())})`
       : barStyleLabel(prefs.barStyle);
     showToast(`Progress bar style: ${label}`);
+  });
+
+  $('#bar-speed-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-bar-speed]');
+    if (!btn) return;
+    prefs.barSpeed = btn.dataset.barSpeed;
+    savePrefs();
+    applyDisplayPrefs();
+    renderBarSpeedPicker();
+    broadcastDisplayState(true);
+    showToast(`Animation speed: ${resolvedBarSpeed().label}`);
+  });
+
+  $('#bar-palette-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-bar-palette]');
+    if (!btn) return;
+    prefs.barPalette = btn.dataset.barPalette;
+    savePrefs();
+    applyDisplayPrefs();
+    renderBarPalettePicker();
+    broadcastDisplayState(true);
+    showToast(`Color palette: ${resolvedBarPalette().name}`);
   });
 
   optAura?.addEventListener('change', () => {
