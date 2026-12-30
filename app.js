@@ -670,6 +670,8 @@ function exitDatePreview({ fromFsExit = false } = {}) {
 // Independent ad-hoc Quick Timer state (does not affect running class timers)
 let qt = {
   open: false,
+  editing: false,
+  expanded: false,
   label: 'Break',
   totalMs: 5 * 60000,
   startedAt: null,
@@ -7733,30 +7735,53 @@ function qtRemainingMs(now = Date.now()) {
   return qt.remainingMs;
 }
 
+function qtIsPristine() {
+  return !qt.running && Math.abs(qt.remainingMs - qt.totalMs) < 500;
+}
+
 function openQuickTimer() {
   qt.open = true;
+  if (qtIsPristine()) qt.editing = false;
   $('#quick-timer-overlay')?.classList.remove('hidden');
   renderQuickTimer();
 }
 
 function closeQuickTimer() {
   qt.open = false;
+  qt.expanded = false;
+  $('#quick-timer-overlay')?.classList.remove('qt-is-expanded');
+  $('#qt-panel')?.classList.remove('is-expanded');
   $('#quick-timer-overlay')?.classList.add('hidden');
   updateQuickTimerDynamic();
 }
 
-function qtStartPreset(min, label) {
+function qtSetDuration(min, { autoStart = false } = {}) {
   dismissActiveAlert('qt');
-  const m = Math.max(1, Math.min(180, Number(min) || 5));
+  const m = Math.max(1, Math.min(180, Math.round(Number(min) || 5)));
   qt.totalMs = m * 60000;
   qt.remainingMs = qt.totalMs;
-  qt.startedAt = Date.now();
-  qt.running = true;
   qt.warned = false;
   qt.beeped = false;
-  if (typeof label === 'string') qt.label = label.trim() || 'Quick Timer';
+  if (autoStart) {
+    qt.startedAt = Date.now();
+    qt.running = true;
+    qt.editing = false;
+  } else {
+    qt.startedAt = null;
+    qt.running = false;
+  }
   renderQuickTimer();
-  updateQuickTimerDynamic();
+}
+
+function qtSetLabel(name) {
+  qt.label = (name || '').trim() || 'Quick Timer';
+  const titleIn = $('#qt-title-in');
+  if (titleIn && document.activeElement !== titleIn) titleIn.value = qt.label;
+  const barName = $('#qt-bar-name');
+  if (barName) barName.textContent = qt.label;
+  document.querySelectorAll('#qt-body .qt-chip').forEach((chip) => {
+    chip.classList.toggle('active', chip.dataset.qtLabel.toLowerCase() === qt.label.toLowerCase());
+  });
 }
 
 function qtTogglePause() {
@@ -7768,9 +7793,21 @@ function qtTogglePause() {
   } else {
     qt.startedAt = Date.now();
     qt.running = true;
+    qt.editing = false;
   }
   renderQuickTimer();
-  updateQuickTimerDynamic();
+}
+
+function qtToggleExpand() {
+  qt.expanded = !qt.expanded;
+  $('#quick-timer-overlay')?.classList.toggle('qt-is-expanded', qt.expanded);
+  $('#qt-panel')?.classList.toggle('is-expanded', qt.expanded);
+  const expBtn = $('#btn-qt-expand');
+  if (expBtn) {
+    expBtn.innerHTML = qt.expanded ? ICO.fsExit : ICO.fsEnter;
+    expBtn.title = qt.expanded ? 'Exit expanded view (Esc / F)' : 'Expand / Project full-screen (F)';
+  }
+  ensureBarShaderLoop();
 }
 
 function qtAddMs(ms) {
@@ -7799,80 +7836,217 @@ function qtReset() {
   qt.remainingMs = qt.totalMs;
   qt.warned = false;
   qt.beeped = false;
+  qt.editing = false;
   renderQuickTimer();
-  updateQuickTimerDynamic();
 }
 
 function renderQuickTimer() {
   const body = $('#qt-body');
   if (!body) return;
   const presets = [1, 2, 3, 5, 10, 15];
-  const activeMin = Math.round(qt.totalMs / 60000);
-  const toggleLabel = qt.running ? 'Pause' : (qt.remainingMs < qt.totalMs ? 'Resume' : 'Start');
+  const labelPresets = ['Break', 'Pair-Share', 'Quiz', 'Stretch'];
+  const activeMin = Math.max(1, Math.round(qt.totalMs / 60000));
+  const isPristine = qtIsPristine();
+  const showSetup = isPristine || qt.editing;
+  const toggleCap = qt.running ? 'Pause' : (isPristine ? 'Start' : 'Resume');
+
+  // Sync header controls
+  const overlay = $('#quick-timer-overlay');
+  const panel = $('#qt-panel');
+  overlay?.classList.toggle('qt-is-expanded', qt.expanded);
+  panel?.classList.toggle('is-expanded', qt.expanded);
+
+  const titleIn = $('#qt-title-in');
+  if (titleIn && document.activeElement !== titleIn) titleIn.value = qt.label;
+
+  const editBtn = $('#btn-qt-edit');
+  if (editBtn) {
+    editBtn.classList.toggle('hidden', isPristine);
+    editBtn.classList.toggle('accent-outline', qt.editing);
+    editBtn.classList.toggle('ghost', !qt.editing);
+    editBtn.textContent = qt.editing ? 'Done' : 'Edit';
+  }
+
+  const expBtn = $('#btn-qt-expand');
+  if (expBtn) {
+    expBtn.innerHTML = qt.expanded ? ICO.fsExit : ICO.fsEnter;
+    expBtn.title = qt.expanded ? 'Exit expanded view (Esc / F)' : 'Expand / Project full-screen (F)';
+  }
+
+  const setupHTML = showSetup ? `
+    <div class="qt-setup">
+      <div class="qt-label-chips" aria-label="Quick labels">
+        ${labelPresets.map((lbl) => `
+          <button type="button" class="qt-chip${qt.label.toLowerCase() === lbl.toLowerCase() ? ' active' : ''}" data-qt-label="${esc(lbl)}">${esc(lbl)}</button>
+        `).join('')}
+      </div>
+      <div class="qt-dur-row">
+        <div class="qt-presets" aria-label="Duration presets">
+          ${presets.map((m) => `
+            <button type="button" class="qt-preset${activeMin === m ? ' active' : ''}" data-qt-preset="${m}">${m}m</button>
+          `).join('')}
+        </div>
+        <span class="qt-dur-sep" aria-hidden="true"></span>
+        <span class="plan-min-stepper qt-min-stepper">
+          <button type="button" class="plan-step-btn" data-qt-step="-1" title="Decrease 1m (Shift: −5m)" aria-label="Decrease minutes">−</button>
+          <input id="qt-min-in" class="in plan-min" type="number" min="1" max="180" value="${activeMin}" aria-label="Custom minutes">
+          <span class="unit">m</span>
+          <button type="button" class="plan-step-btn" data-qt-step="1" title="Increase 1m (Shift: +5m)" aria-label="Increase minutes">+</button>
+        </span>
+      </div>
+    </div>` : '';
 
   body.innerHTML = `
     <div class="qt-wrap">
-      <div class="qt-presets">
-        ${presets.map((m) => `
-          <button class="btn small ${activeMin === m && qt.running ? 'accent-outline' : ''}" data-qt-preset="${m}">${m}m</button>
-        `).join('')}
+      ${setupHTML}
+      <div class="qt-hero">
+        <div class="qt-meta-row">
+          <span id="qt-status-pill" class="phase-pill">Ready</span>
+          <span id="qt-ends-pill" class="qt-ends-pill"></span>
+        </div>
+        <div id="qt-big" class="qt-big"></div>
       </div>
-      <div class="qt-custom-row">
-        <input id="qt-label-in" class="in" type="text" value="${esc(qt.label)}" placeholder="Label (Break, Pair-Share, Quiz…)" style="flex:1;min-width:10rem">
-        <input id="qt-min-in" class="in" type="number" min="1" max="180" value="${activeMin}" style="width:4.5rem" aria-label="Minutes">
-        <span class="unit">min</span>
-        <button class="btn small accent-outline" data-qt-action="custom-start">Start</button>
-      </div>
-      <div id="qt-big" class="qt-big"></div>
-      <div class="qt-bar-track">
-        <div id="qt-bar-fill" class="qt-bar-fill"></div>
-        <canvas id="qt-bar-canvas" class="qt-bar-canvas" aria-hidden="true"></canvas>
+      <div class="qt-bar-wrap">
+        <div id="qt-bar-track" class="qt-bar-track">
+          <div id="qt-bar-fill" class="qt-bar-fill"></div>
+          <canvas id="qt-bar-canvas" class="qt-bar-canvas" aria-hidden="true"></canvas>
+          <div class="qt-bar-label">
+            <span id="qt-bar-name" class="qt-bar-name">${esc(qt.label || 'Quick Timer')}</span>
+            <span id="qt-bar-dur" class="qt-bar-dur">${activeMin}m</span>
+          </div>
+        </div>
       </div>
       <div class="qt-controls">
-        <button class="btn small" data-qt-adj="-60000">−1m</button>
-        <button class="btn primary" data-qt-action="toggle">${toggleLabel}</button>
-        <button class="btn small" data-qt-adj="60000">+1m</button>
-        <button class="btn small ghost" data-qt-action="reset">Reset</button>
+        <div class="rail-action">
+          <button type="button" id="qt-btn-sub" class="btn time-btn time-sub" data-qt-adj="-60000" title="Subtract 1 min (Shift: −5m, key: −)" aria-label="Subtract 1 minute">
+            <span class="time-icon time-icon-sub"></span><span class="time-n">1</span>
+          </button>
+          <span class="rail-cap">−1m</span>
+        </div>
+        <div class="rail-action">
+          <button type="button" class="btn primary cta-circle" data-qt-action="toggle" title="${toggleCap} (Space / P)" aria-label="${toggleCap}">
+            ${qt.running ? ICO.pause : ICO.playSm}
+          </button>
+          <span class="rail-cap">${toggleCap}</span>
+        </div>
+        <div class="rail-action">
+          <button type="button" class="btn time-btn time-add" data-qt-adj="60000" title="Add 1 min (Shift: +5m, key: =)" aria-label="Add 1 minute">
+            <span class="time-icon time-icon-add"></span><span class="time-n">1</span>
+          </button>
+          <span class="rail-cap">+1m</span>
+        </div>
+        <div class="rail-action">
+          <button type="button" id="qt-btn-reset" class="btn back-circle" data-qt-action="reset" ${isPristine ? 'disabled' : ''} title="Reset timer (R)" aria-label="Reset timer">
+            ${ICO.rotateCcw}
+          </button>
+          <span class="rail-cap">Reset</span>
+        </div>
       </div>
-      <p class="muted" style="margin:0;font-size:0.78rem">Runs independently of your class timer. Closing keeps it ticking in the background.</p>
+      <p class="qt-foot-hint">Runs independently of your class timer · closing keeps it ticking in the top bar</p>
     </div>`;
 
   updateQuickTimerDynamic();
 }
 
 function updateQuickTimerDynamic() {
-  const rem = qtRemainingMs();
+  const now = Date.now();
+  const rem = qtRemainingMs(now);
   const overdue = rem < 0;
+  const isPristine = qtIsPristine();
+  const isPaused = !qt.running && !isPristine;
   const warnMs = qt.totalMs >= 120000 ? 30000 : Math.min(15000, qt.totalMs * 0.2);
   const warning = qt.running && !overdue && rem <= warnMs;
 
   if (qt.running && warning && !qt.warned) {
     qt.warned = true;
     if (prefs.warnChime) warnChime();
-    triggerVisualFlash('warn', false, qt.open ? $('#quick-timer-overlay .qt-panel') : null);
+    triggerVisualFlash('warn', false, qt.open ? $('#qt-panel') : null);
   }
 
   if (qt.running && overdue && !qt.beeped) {
     qt.beeped = true;
     chime({ label: `${qt.label || 'Quick Timer'} · Time's up`, source: 'qt', flash: false });
-    triggerVisualFlash('over', false, qt.open ? $('#quick-timer-overlay .qt-panel') : null);
+    triggerVisualFlash('over', false, qt.open ? $('#qt-panel') : null);
   }
 
   const topBtn = $('#btn-quick-timer');
+  const topBadge = $('#qt-top-badge');
+  const showBadge = qt.running || isPaused;
   if (topBtn) {
+    topBtn.classList.toggle('qt-has-badge', showBadge);
     topBtn.classList.toggle('qt-live', qt.running);
-    topBtn.title = qt.running
-      ? `Quick Timer (${qt.label}): ${overdue ? '+' : ''}${fmtDur(Math.abs(rem))} — click to view`
+    topBtn.classList.toggle('qt-paused', isPaused);
+    topBtn.classList.toggle('qt-warn', warning);
+    topBtn.classList.toggle('qt-over', overdue);
+    topBtn.title = showBadge
+      ? `Quick Timer (${qt.label}): ${isPaused ? 'Paused · ' : ''}${overdue ? '+' : ''}${fmtDur(Math.abs(rem))} — click to view`
       : 'Quick Timer (Q) — standalone break or exercise countdown';
+  }
+  if (topBadge) {
+    topBadge.classList.toggle('hidden', !showBadge);
+    if (showBadge) {
+      const txt = `${overdue ? '+' : ''}${fmtDur(Math.abs(rem))}`;
+      if (topBadge.textContent !== txt) topBadge.textContent = txt;
+    }
   }
 
   if (!qt.open) return;
+
+  const panel = $('#qt-panel');
+  if (panel) {
+    panel.classList.toggle('state-paused', isPaused);
+    panel.classList.toggle('state-warning', warning);
+    panel.classList.toggle('state-overdue', overdue && !isPaused);
+  }
+
+  const statusPill = $('#qt-status-pill');
+  if (statusPill) {
+    statusPill.className = 'phase-pill';
+    if (overdue && !isPaused) {
+      statusPill.classList.add('pill-over');
+      statusPill.textContent = "Time's up";
+    } else if (isPaused) {
+      statusPill.classList.add('pill-paused');
+      statusPill.textContent = overdue ? "Paused · Over" : 'Paused';
+    } else if (warning) {
+      statusPill.classList.add('pill-warn');
+      statusPill.textContent = 'Almost done';
+    } else if (qt.running) {
+      statusPill.textContent = 'Running';
+    } else {
+      statusPill.textContent = 'Ready';
+    }
+  }
+
+  const endsPill = $('#qt-ends-pill');
+  if (endsPill) {
+    const endClock = fmt12Date(new Date(now + rem));
+    const endHTML = overdue
+      ? `Ended <strong>${esc(endClock)}</strong>`
+      : (qt.running ? `Ends at <strong>${esc(endClock)}</strong>` : `Ends ~<strong>${esc(endClock)}</strong>`);
+    if (endsPill.innerHTML !== endHTML) endsPill.innerHTML = endHTML;
+  }
+
   const big = $('#qt-big');
   if (big) {
     renderBigDur(big, Math.abs(rem), overdue ? '+' : '');
     big.classList.toggle('over', overdue);
     big.classList.toggle('warn', warning);
+    big.classList.toggle('paused', isPaused);
   }
+
+  const subBtn = $('#qt-btn-sub');
+  if (subBtn) subBtn.disabled = rem <= 0;
+
+  const barDur = $('#qt-bar-dur');
+  if (barDur) {
+    const durStr = `${Math.max(1, Math.round(qt.totalMs / 60000))}m`;
+    if (barDur.textContent !== durStr) barDur.textContent = durStr;
+  }
+
+  const track = $('#qt-bar-track');
+  if (track) track.classList.toggle('is-active', qt.running || isPaused || overdue);
+
   const fill = $('#qt-bar-fill');
   if (fill) {
     const pct = overdue ? 100 : Math.min(100, Math.max(0, ((qt.totalMs - rem) / Math.max(1, qt.totalMs)) * 100));
@@ -7965,10 +8139,12 @@ function resetAllData(e) {
   plannerDateKey = 'default';
   expandedTemplateIds.clear();
   qt.running = false;
+  qt.editing = false;
+  qt.expanded = false;
   qt.startedAt = null;
   qt.totalMs = 5 * 60000;
   qt.remainingMs = qt.totalMs;
-  qt.label = 'Quick Timer';
+  qt.label = 'Break';
   qt.warned = false;
   qt.beeped = false;
   saveConfig();
@@ -8998,46 +9174,84 @@ function init() {
     else openQuickTimer();
   });
   $('#btn-close-qt')?.addEventListener('click', closeQuickTimer);
+  $('#btn-qt-expand')?.addEventListener('click', qtToggleExpand);
+  $('#btn-qt-edit')?.addEventListener('click', () => {
+    qt.editing = !qt.editing;
+    renderQuickTimer();
+  });
+  $('#qt-title-in')?.addEventListener('input', (e) => {
+    qtSetLabel(e.target.value);
+  });
+  $('#qt-title-in')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.target.blur();
+      if (!qt.running) qtTogglePause();
+    }
+  });
   $('#quick-timer-overlay')?.addEventListener('click', (e) => {
     if (e.target === $('#quick-timer-overlay')) closeQuickTimer();
   });
   $('#qt-body')?.addEventListener('click', (e) => {
+    const labelBtn = e.target.closest('[data-qt-label]');
+    if (labelBtn) {
+      qtSetLabel(labelBtn.dataset.qtLabel);
+      return;
+    }
     const presetBtn = e.target.closest('[data-qt-preset]');
     if (presetBtn) {
-      const lbl = $('#qt-label-in')?.value ?? qt.label;
-      qtStartPreset(Number(presetBtn.dataset.qtPreset), lbl);
+      qtSetDuration(Number(presetBtn.dataset.qtPreset));
+      return;
+    }
+    const stepBtn = e.target.closest('[data-qt-step]');
+    if (stepBtn) {
+      const curMin = Math.max(1, Math.round(qt.totalMs / 60000));
+      const delta = (Number(stepBtn.dataset.qtStep) || 0) * (e.shiftKey ? 5 : 1);
+      qtSetDuration(curMin + delta);
       return;
     }
     const adjBtn = e.target.closest('[data-qt-adj]');
     if (adjBtn) {
-      qtAddMs(Number(adjBtn.dataset.qtAdj));
+      qtAddMs((Number(adjBtn.dataset.qtAdj) || 0) * (e.shiftKey ? 5 : 1));
       adjBtn.blur();
       return;
     }
     const actBtn = e.target.closest('[data-qt-action]');
     if (!actBtn) return;
     const act = actBtn.dataset.qtAction;
-    if (act === 'custom-start') {
-      const m = Number($('#qt-min-in')?.value) || 5;
-      const lbl = $('#qt-label-in')?.value ?? 'Quick Timer';
-      qtStartPreset(m, lbl);
-    } else if (act === 'toggle') {
+    if (act === 'toggle') {
       qtTogglePause();
     } else if (act === 'reset') {
       qtReset();
     }
   });
   $('#qt-body')?.addEventListener('input', (e) => {
-    if (e.target.id === 'qt-label-in') {
-      qt.label = e.target.value;
+    if (e.target.id === 'qt-min-in') {
+      const v = Math.round(Number(e.target.value));
+      if (v >= 1 && v <= 180) {
+        dismissActiveAlert('qt');
+        qt.totalMs = v * 60000;
+        qt.remainingMs = qt.totalMs;
+        qt.startedAt = null;
+        qt.running = false;
+        qt.warned = false;
+        qt.beeped = false;
+        document.querySelectorAll('#qt-body .qt-preset').forEach((b) => {
+          b.classList.toggle('active', Number(b.dataset.qtPreset) === v);
+        });
+        updateQuickTimerDynamic();
+      }
+    }
+  });
+  $('#qt-body')?.addEventListener('change', (e) => {
+    if (e.target.id === 'qt-min-in') {
+      qtSetDuration(Number(e.target.value) || 5);
     }
   });
   $('#qt-body')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.target.id === 'qt-min-in' || e.target.id === 'qt-label-in')) {
+    if (e.key === 'Enter' && e.target.id === 'qt-min-in') {
       e.preventDefault();
-      const m = Number($('#qt-min-in')?.value) || 5;
-      const lbl = $('#qt-label-in')?.value ?? 'Quick Timer';
-      qtStartPreset(m, lbl);
+      qtSetDuration(Number(e.target.value) || 5, { autoStart: true });
     }
   });
   $('#btn-popout')?.addEventListener('click', openDisplayWindow);
@@ -9342,7 +9556,8 @@ function init() {
     if (!$('#quick-timer-overlay').classList.contains('hidden')) {
       const inInput = !!e.target.closest('input, select, textarea');
       if (e.key === 'Escape') {
-        closeQuickTimer();
+        if (qt.expanded) qtToggleExpand();
+        else closeQuickTimer();
       } else if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === 'q' || e.key === 'Q') {
           e.preventDefault();
@@ -9356,6 +9571,9 @@ function init() {
         } else if (e.code === 'Minus' || e.code === 'NumpadSubtract') {
           e.preventDefault();
           qtAddMs((e.shiftKey ? -5 : -1) * 60000);
+        } else if (e.key === 'r' || e.key === 'R') {
+          e.preventDefault();
+          qtReset();
         } else if (e.key === 'm' || e.key === 'M') {
           e.preventDefault();
           toggleSoundMute({ toast: true });
@@ -9364,7 +9582,7 @@ function init() {
           setTheme(prefs.theme === 'light' ? 'dark' : 'light');
         } else if (e.key === 'f' || e.key === 'F') {
           e.preventDefault();
-          toggleFullscreen();
+          qtToggleExpand();
         } else if (e.key === '?') {
           e.preventDefault();
           openShortcuts();

@@ -32,8 +32,10 @@
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
         <span id="sync-top-label">Sync</span>
       </button>
-      <button id="btn-quick-timer" class="icon-btn" title="Quick Timer (Q) — standalone break or exercise countdown" aria-label="Quick Timer">
+      <button id="btn-quick-timer" class="icon-btn qt-top-btn" title="Quick Timer (Q) — standalone break or exercise countdown" aria-label="Quick Timer">
+        <span class="qt-top-dot" aria-hidden="true"></span>
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2h14M5 22h14M7 2v4.5a5 5 0 0 0 2.5 4.33L12 12l2.5-1.17A5 5 0 0 0 17 6.5V2M7 22v-4.5a5 5 0 0 1 2.5-4.33L12 12l2.5 1.17a5 5 0 0 1 2.5 4.33V22"/></svg>
+        <span id="qt-top-badge" class="qt-top-badge hidden"></span>
       </button>
       <button id="btn-popout" class="icon-btn" title="Open clean audience/projector display window" aria-label="Pop-out display">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
@@ -295,14 +297,23 @@
   </div>
 
   <div id="quick-timer-overlay" class="overlay hidden">
-    <div class="panel qt-panel" role="dialog" aria-modal="true" aria-label="Quick Timer">
-      <div class="panel-head">
-        <h2>Quick Timer</h2>
-        <button id="btn-close-qt" class="icon-btn" title="Close (keeps running in background)" aria-label="Close Quick Timer">
-          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-        </button>
+    <div id="qt-panel" class="panel qt-panel" role="dialog" aria-modal="true" aria-label="Quick Timer">
+      <div class="panel-head qt-head">
+        <div class="qt-head-left">
+          <svg class="ico ico-brand" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2h14M5 22h14M7 2v4.5a5 5 0 0 0 2.5 4.33L12 12l2.5-1.17A5 5 0 0 0 17 6.5V2M7 22v-4.5a5 5 0 0 1 2.5-4.33L12 12l2.5 1.17a5 5 0 0 1 2.5 4.33V22"/></svg>
+          <input id="qt-title-in" class="qt-title-in" type="text" value="Break" placeholder="Quick Timer" aria-label="Quick Timer label" title="Click to rename timer">
+        </div>
+        <div class="qt-head-actions">
+          <button type="button" id="btn-qt-edit" class="btn xs ghost hidden" title="Change duration or label">Edit</button>
+          <button type="button" id="btn-qt-expand" class="icon-btn" title="Expand / Project full-screen (F)" aria-label="Expand Quick Timer">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+          <button type="button" id="btn-close-qt" class="icon-btn" title="Close (Esc — keeps running in background)" aria-label="Close Quick Timer">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
       </div>
-      <div class="panel-body" id="qt-body"></div>
+      <div class="panel-body qt-body" id="qt-body"></div>
     </div>
   </div>
 

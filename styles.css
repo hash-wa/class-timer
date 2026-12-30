@@ -351,18 +351,98 @@ body.display-mode .alert-banner { display: none !important; }
   filter: brightness(1.08);
 }
 
-/* Quick Timer live dot on topbar button when running in background */
-#btn-quick-timer { position: relative; }
-#btn-quick-timer.qt-live::after {
-  content: "";
-  position: absolute;
-  top: 0.28rem;
-  right: 0.28rem;
-  width: 0.48rem;
-  height: 0.48rem;
+/* Quick Timer topbar button & live background countdown pill */
+#btn-quick-timer {
+  position: relative;
+  gap: 0;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, padding 0.15s;
+}
+
+.qt-top-dot {
+  display: none;
+  width: 0.45rem;
+  height: 0.45rem;
   border-radius: 50%;
   background: var(--green);
+  flex-shrink: 0;
+}
+
+.qt-top-badge {
+  font-family: var(--clock-font);
+  font-weight: var(--clock-sub-weight, 600);
+  font-feature-settings: var(--clock-features, "tnum" 1);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.qt-top-badge.hidden { display: none; }
+
+#btn-quick-timer.qt-has-badge {
+  gap: 0.36rem;
+  padding: 0.28rem 0.68rem;
+  border-radius: 999px;
+  border-color: rgba(var(--accent2-rgb), 0.44);
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--text);
+}
+
+#btn-quick-timer.qt-has-badge .qt-top-dot {
+  display: inline-block;
+}
+
+#btn-quick-timer.qt-live .qt-top-dot {
+  background: var(--green);
   animation: chip-live-pulse 1.4s ease-in-out infinite;
+}
+
+#btn-quick-timer.qt-paused {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  border-style: dashed;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#btn-quick-timer.qt-paused .qt-top-dot {
+  background: var(--ui-accent);
+  opacity: 0.75;
+  animation: none;
+}
+
+#btn-quick-timer.qt-warn {
+  border-color: rgba(251, 191, 36, 0.62);
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber);
+}
+
+#btn-quick-timer.qt-warn .qt-top-dot {
+  background: var(--amber);
+}
+
+#btn-quick-timer.qt-over {
+  border-color: rgba(251, 113, 133, 0.72);
+  background: rgba(244, 63, 94, 0.18);
+  color: var(--red);
+}
+
+#btn-quick-timer.qt-over .qt-top-dot {
+  background: var(--red);
+}
+
+html.light #btn-quick-timer.qt-has-badge {
+  border-color: rgba(var(--accent-rgb), 0.38);
+  background: rgba(var(--accent-rgb), 0.09);
+}
+
+html.light #btn-quick-timer.qt-warn {
+  border-color: rgba(217, 119, 6, 0.48);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+html.light #btn-quick-timer.qt-over {
+  border-color: rgba(225, 29, 72, 0.5);
+  background: rgba(244, 63, 94, 0.12);
 }
 
 /* Small notification dot for a sync error */
@@ -5454,31 +5534,343 @@ html.light .insight-kpi {
 .insight-row-stat .delta-over { color: var(--amber); }
 .insight-row-stat .delta-under { color: var(--green); }
 
-/* Ad-hoc Quick Timer Modal */
-.qt-panel { width: min(36rem, 100%); }
+/* Ad-hoc Quick Timer Modal (matches main stage cockpit aesthetic) */
+.overlay.qt-is-expanded {
+  padding: 1vh 1vw;
+  align-items: stretch;
+}
+
+.qt-panel {
+  position: relative;
+  width: min(35rem, 100%);
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.qt-panel::before {
+  content: "";
+  position: absolute;
+  inset: -16%;
+  z-index: 0;
+  pointer-events: none;
+  filter: blur(44px);
+  opacity: 0.72;
+  background:
+    radial-gradient(52% 46% at 50% 35%, rgba(var(--accent-rgb), 0.16), transparent 72%),
+    radial-gradient(44% 40% at 80% 85%, rgba(var(--accent2-rgb), 0.11), transparent 70%);
+  transition: opacity 0.4s ease, background 0.5s ease;
+}
+
+html.light .qt-panel::before {
+  opacity: 0.45;
+}
+
+body.no-aura .qt-panel::before { opacity: 0 !important; }
+
+.qt-panel > * {
+  position: relative;
+  z-index: 1;
+}
+
+.qt-panel.state-paused {
+  border-style: dashed;
+  border-color: rgba(var(--accent-rgb), 0.65);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(var(--accent-rgb), 0.22);
+}
+
+.qt-panel.state-paused::before {
+  background: radial-gradient(50% 45% at 50% 42%, rgba(148, 163, 184, 0.12), transparent 72%);
+}
+
+.qt-panel.state-warning {
+  border-color: rgba(251, 191, 36, 0.78);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 0 0 2px rgba(251, 191, 36, 0.34), 0 0 42px rgba(251, 191, 36, 0.18);
+}
+
+.qt-panel.state-warning::before {
+  background:
+    radial-gradient(54% 48% at 50% 40%, rgba(245, 158, 11, 0.26), transparent 72%),
+    radial-gradient(44% 40% at 78% 85%, rgba(251, 191, 36, 0.16), transparent 70%);
+}
+
+.qt-panel.state-overdue {
+  border-color: rgba(251, 113, 133, 0.9);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52), 0 0 0 3px rgba(251, 113, 133, 0.42), 0 0 50px rgba(244, 63, 94, 0.24);
+  animation: card-overdue-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.qt-panel.state-overdue::before {
+  background:
+    radial-gradient(56% 50% at 50% 40%, rgba(244, 63, 94, 0.28), transparent 72%),
+    radial-gradient(44% 40% at 24% 85%, rgba(251, 113, 133, 0.18), transparent 70%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qt-panel.state-overdue { animation: none; }
+}
+
+.qt-panel.is-expanded {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  border-radius: 1.45rem;
+}
+
+.qt-head {
+  padding: 0.72rem 1rem;
+}
+
+.qt-head-left {
+  display: flex;
+  align-items: center;
+  gap: 0.48rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.qt-title-in {
+  font: inherit;
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.55rem;
+  padding: 0.22rem 0.5rem;
+  min-width: 0;
+  flex: 1;
+  max-width: 18rem;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.qt-title-in:hover {
+  background: var(--surface-soft);
+  border-color: var(--card-border);
+}
+
+.qt-title-in:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: rgba(var(--accent-rgb), 0.65);
+}
+
+.qt-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  flex-shrink: 0;
+}
+
+.qt-head-actions .hidden { display: none; }
+
+.qt-body {
+  padding: 0.95rem 1.15rem 1.15rem;
+}
+
+.qt-panel.is-expanded .qt-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 1.5vmin 2.4vmin 2vmin;
+  overflow: hidden;
+}
 
 .qt-wrap {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1rem;
+  gap: 0.9rem;
   text-align: center;
 }
 
-.qt-presets {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.45rem;
+.qt-panel.is-expanded .qt-wrap {
+  flex: 1;
+  min-height: 0;
+  justify-content: space-between;
+  gap: 1.2vmin;
 }
 
-.qt-custom-row {
+/* Compact setup drawer inside Quick Timer (auto-hidden once running; toggleable via Edit) */
+.qt-setup {
+  width: 100%;
+  background: var(--surface-soft);
+  border: 1px solid var(--card-border);
+  border-radius: 0.95rem;
+  padding: 0.62rem 0.72rem;
   display: flex;
-  gap: 0.5rem;
+  flex-direction: column;
+  gap: 0.52rem;
+}
+
+.qt-panel.is-expanded .qt-setup {
+  max-width: 38rem;
+}
+
+.qt-label-chips {
+  display: flex;
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
+  gap: 0.34rem;
+}
+
+.qt-chip {
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: 999px;
+  padding: 0.22rem 0.68rem;
+  min-height: 1.78rem;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.qt-chip:hover {
+  color: var(--text);
+  border-color: rgba(var(--accent2-rgb), 0.45);
+  background: var(--surface-hover);
+}
+
+.qt-chip.active {
+  color: var(--ui-accent);
+  border-color: rgba(var(--accent2-rgb), 0.55);
+  background: rgba(var(--accent-rgb), 0.16);
+}
+
+html.light .qt-chip.active {
+  border-color: rgba(var(--accent-rgb), 0.48);
+  background: rgba(var(--accent-rgb), 0.11);
+}
+
+.qt-dur-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+}
+
+.qt-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.28rem;
+}
+
+.qt-preset {
+  font: inherit;
+  font-family: var(--clock-font);
+  font-weight: var(--clock-sub-weight, 600);
+  font-feature-settings: var(--clock-features, "tnum" 1);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.74rem;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: 0.55rem;
+  padding: 0.26rem 0.54rem;
+  min-height: 1.92rem;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.qt-preset:hover {
+  color: var(--text);
+  border-color: rgba(var(--accent2-rgb), 0.45);
+  background: var(--surface-hover);
+}
+
+.qt-preset.active {
+  color: var(--text);
+  border-color: rgba(var(--accent-rgb), 0.68);
+  background: rgba(var(--accent-rgb), 0.2);
+}
+
+.qt-dur-sep {
+  width: 1px;
+  height: 1.3rem;
+  background: var(--card-border);
+  margin: 0 0.1rem;
+}
+
+/* Reuse app's pill stepper cleanly inside Quick Timer */
+.qt-min-stepper {
+  height: 1.92rem;
+}
+
+.qt-min-stepper .plan-min {
+  width: 2.7rem;
+  min-height: 1.75rem;
+  padding: 0.1rem 0.15rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  background: transparent;
+  border-color: transparent;
+  -moz-appearance: textfield;
+}
+
+.qt-min-stepper .plan-min::-webkit-outer-spin-button,
+.qt-min-stepper .plan-min::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.qt-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
   width: 100%;
+  padding: 0.25rem 0 0.1rem;
+}
+
+.qt-panel.is-expanded .qt-hero {
+  flex: 1;
+  min-height: 0;
+  gap: 1.2vmin;
+}
+
+.qt-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.qt-ends-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.2rem 0.68rem;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--card-border);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.qt-ends-pill strong {
+  font-family: var(--clock-font);
+  font-weight: var(--clock-sub-weight, 600);
+  font-feature-settings: var(--clock-features, "tnum" 1);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.qt-panel.is-expanded .qt-ends-pill {
+  font-size: clamp(0.84rem, 1.9vmin, 1.35rem);
+  padding: 0.32em 0.9em;
+}
+
+.qt-panel.is-expanded .phase-pill {
+  font-size: clamp(0.8rem, 1.9vmin, 1.4rem);
+  padding: 0.32em 0.85em;
 }
 
 .qt-big {
@@ -5486,22 +5878,34 @@ html.light .insight-kpi {
   align-items: flex-start;
   justify-content: center;
   font-family: var(--clock-font);
-  font-size: calc(clamp(4.2rem, 14vw, 8.2rem) * var(--clock-scale, 1));
+  font-size: clamp(3.6rem, min(calc(13.5vw * var(--clock-scale, 1)), 22vh), 7.6rem);
   font-weight: var(--clock-weight, 800);
   line-height: 1;
   letter-spacing: var(--clock-track, 0em);
   font-feature-settings: var(--clock-features, "tnum" 1);
   font-variant-numeric: tabular-nums;
   padding-right: 0.035em;
-  margin: 0.35rem 0;
+  margin: 0.2rem 0;
 }
 
 .qt-big.over {
-  font-size: calc(clamp(3.6rem, 12vw, 7.0rem) * var(--clock-scale, 1));
+  font-size: clamp(3.2rem, min(calc(11.5vw * var(--clock-scale, 1)), 20vh), 6.6rem);
 }
 
 .qt-big.has-hours {
-  font-size: calc(clamp(3.0rem, 9.5vw, 5.6rem) * var(--clock-scale, 1));
+  font-size: clamp(2.8rem, min(calc(9.5vw * var(--clock-scale, 1)), 18vh), 5.4rem);
+}
+
+.qt-panel.is-expanded .qt-big {
+  font-size: clamp(4.8rem, min(calc(40vw * var(--clock-scale, 1)), 42vh), 52rem);
+}
+
+.qt-panel.is-expanded .qt-big.over {
+  font-size: clamp(4.2rem, min(calc(36vw * var(--clock-scale, 1)), 40vh), 46rem);
+}
+
+.qt-panel.is-expanded .qt-big.has-hours {
+  font-size: clamp(3.5rem, min(calc(24vw * var(--clock-scale, 1)), 38vh), 36rem);
 }
 
 .qt-big .big-main {
@@ -5517,35 +5921,68 @@ html.light .insight-kpi {
   margin-top: 0.08em;
   line-height: 1;
 }
-.qt-big .big-prefix { font-size: 0.62em; align-self: center; margin-right: 0.05em; opacity: 0.86; }
+.qt-big .big-prefix {
+  font-size: 0.62em;
+  align-self: center;
+  margin-right: 0.05em;
+  font-weight: var(--clock-sub-weight, 600);
+  opacity: 0.86;
+}
+.qt-big.paused { opacity: 0.62; }
 .qt-big.warn { color: var(--amber); }
 .qt-big.over { color: var(--red); }
+
+/* Stage-matched rounded progress bar inside Quick Timer */
+.qt-bar-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
 
 .qt-bar-track {
   position: relative;
   width: 100%;
-  height: 1.55rem;
-  padding: 2px;
-  border-radius: 999px;
+  height: 2.85rem;
+  border-radius: 0.92rem;
   background: var(--track);
   overflow: hidden;
   border: 1px solid var(--card-border);
-  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), inset 0 -1px 0 rgba(0, 0, 0, 0.24);
+  transition: border-color 0.2s ease, box-shadow 0.25s ease;
+}
+
+.qt-panel.is-expanded .qt-bar-track {
+  height: clamp(3.2rem, 10vmin, 7rem);
 }
 
 html.light .qt-bar-track {
-  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.10);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.qt-bar-track.is-active {
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow: 0 0 14px var(--pal-u-g, rgba(var(--accent-rgb), 0.28)), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+html.light .qt-bar-track.is-active {
+  border-color: rgba(var(--accent-rgb), 0.42);
+}
+
+body[data-bar-style="minimal"] .qt-bar-track.is-active {
+  box-shadow: none;
 }
 
 .qt-bar-fill {
-  position: relative;
-  height: 100%;
+  position: absolute;
+  inset: 0 auto 0 0;
   width: 0%;
-  border-radius: 999px;
+  border-radius: 0.82rem;
   background: linear-gradient(90deg, var(--pal-u-a, #6366f1) 0%, var(--pal-u-b, #22d3ee) 100%);
+  opacity: 0.88;
   box-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.28),
-    inset 0 -2px 4px rgba(0, 0, 0, 0.18),
+    inset 0 1px 1px rgba(255, 255, 255, 0.24),
+    inset 0 -2px 5px rgba(0, 0, 0, 0.2),
     0 0 10px var(--pal-u-g, rgba(34, 211, 238, 0.3));
   transition: width 0.25s linear;
 }
@@ -5558,11 +5995,12 @@ html.light .qt-bar-track {
 .qt-bar-fill.over {
   background: var(--grad-hot);
   box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.4), 0 0 18px rgba(244, 63, 94, 0.58);
+  animation: blink 0.45s ease-in-out infinite alternate;
 }
 
 body[data-bar-style="minimal"] .qt-bar-fill {
   box-shadow: none;
-  opacity: 0.78;
+  opacity: 0.74;
 }
 
 .qt-bar-canvas {
@@ -5570,7 +6008,6 @@ body[data-bar-style="minimal"] .qt-bar-fill {
   inset: 0;
   width: 100%;
   height: 100%;
-  border-radius: 999px;
   pointer-events: none;
   z-index: 1;
 }
@@ -5579,12 +6016,108 @@ body.bar-is-shader .qt-bar-fill {
   opacity: 0;
 }
 
-.qt-controls {
+body.bar-is-shader .qt-bar-canvas[data-state="over"] {
+  animation: blink 0.45s ease-in-out infinite alternate;
+}
+
+.qt-bar-label {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
   display: flex;
-  gap: 0.65rem;
   align-items: center;
   justify-content: center;
-  flex-wrap: wrap;
+  gap: 0.55rem;
+  padding: 0 0.75rem;
+  color: var(--text);
+  text-shadow: 0 1px 5px rgba(0, 0, 0, 0.72), 0 0 10px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+}
+
+html.light .qt-bar-label {
+  text-shadow: 0 0 4px rgba(255, 255, 255, 0.88), 0 0 9px rgba(255, 255, 255, 0.7);
+}
+
+.qt-bar-name {
+  font-weight: 700;
+  font-size: 0.9rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qt-bar-dur {
+  font-family: var(--clock-font);
+  font-weight: var(--clock-sub-weight, 600);
+  font-feature-settings: var(--clock-features, "tnum" 1);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.76rem;
+  opacity: 0.86;
+  white-space: nowrap;
+}
+
+.qt-panel.is-expanded .qt-bar-name {
+  font-size: clamp(0.98rem, 2.5vmin, 2rem);
+}
+
+.qt-panel.is-expanded .qt-bar-dur {
+  font-size: clamp(0.8rem, 1.8vmin, 1.45rem);
+}
+
+/* Circular cockpit controls matching main stage */
+.qt-controls {
+  display: flex;
+  gap: 1.05rem;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0.2rem 0 0.1rem;
+}
+
+.qt-controls .time-btn {
+  width: 3.2rem;
+  height: 3.2rem;
+  font-size: 0.9rem;
+}
+
+.qt-controls .btn.primary.cta-circle {
+  width: 4.15rem;
+  height: 4.15rem;
+}
+
+.qt-controls .btn.back-circle {
+  width: 3.2rem;
+  height: 3.2rem;
+}
+
+.qt-panel.is-expanded .qt-controls {
+  gap: clamp(1.2rem, 3.2vmin, 2.4rem);
+}
+
+.qt-panel.is-expanded .qt-controls .time-btn {
+  width: clamp(3.6rem, 8.2vmin, 5.6rem);
+  height: clamp(3.6rem, 8.2vmin, 5.6rem);
+  font-size: clamp(0.98rem, 2.1vmin, 1.55rem);
+}
+
+.qt-panel.is-expanded .qt-controls .btn.primary.cta-circle {
+  width: clamp(4.5rem, 10.6vmin, 7.2rem);
+  height: clamp(4.5rem, 10.6vmin, 7.2rem);
+}
+
+.qt-panel.is-expanded .qt-controls .btn.back-circle {
+  width: clamp(3.5rem, 7.8vmin, 5.4rem);
+  height: clamp(3.5rem, 7.8vmin, 5.4rem);
+}
+
+.qt-foot-hint {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--muted);
+  opacity: 0.78;
+}
+
+.qt-panel.is-expanded .qt-foot-hint {
+  display: none;
 }
 
 /* Hide keyboard shortcut hint on touch-first devices like Samsung Galaxy Tab */
