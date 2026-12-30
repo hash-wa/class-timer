@@ -179,6 +179,31 @@ function clonePlanObj(plan) {
   };
 }
 
+function enforceLastFill(acts, { prevRestMin = 0 } = {}) {
+  if (!Array.isArray(acts) || !acts.length) return acts;
+  const lastIdx = acts.length - 1;
+  acts.forEach((a, i) => {
+    const wasFill = Boolean(a.fill);
+    a.fill = i === lastIdx;
+    if (!a.fill) {
+      if (wasFill && (!a.min || a.min <= 1)) {
+        a.min = prevRestMin >= 15
+          ? Math.max(5, Math.min(35, prevRestMin - 10))
+          : Math.max(5, Math.round(prevRestMin / 2) || 10);
+      } else if (!a.min || a.min < 1) {
+        a.min = 10;
+      }
+    }
+  });
+  return acts;
+}
+
+function currentRestMinFor(cls, plan) {
+  if (!cls || !plan || !Array.isArray(plan.activities) || !plan.activities.length) return 0;
+  const durs = regularPlannedDurationsMs(cls, plan);
+  return Math.round((durs[plan.activities.length - 1] || 0) / 60000);
+}
+
 function normalizePlanObj(plan) {
   if (!plan || typeof plan !== 'object') return defaultClassPlan();
   if (plan.mode !== 'presentations') plan.mode = 'regular';
@@ -188,6 +213,7 @@ function normalizePlanObj(plan) {
     a.min = Math.max(1, Math.round(Number(a.min) || 1));
     a.fill = !!a.fill;
   });
+  enforceLastFill(plan.activities);
   const defP = defaultPresentationsPlan(4);
   plan.presentations = Object.assign(defP, plan.presentations || {});
   plan.presentations.customTiming = !!plan.presentations.customTiming;
@@ -430,6 +456,10 @@ function migrateConfig(raw) {
     }
   });
 
+  cfg.activitySets.forEach((s) => {
+    if (Array.isArray(s.activities) && s.activities.length) enforceLastFill(s.activities);
+  });
+
   cfg.conferences.forEach((conf) => {
     const def = defaultConference(conf.name || 'Senior Conference');
     Object.assign(conf, {
@@ -491,8 +521,9 @@ let syncStatus = { state: 'idle', message: '' };
 // Transient UI state (not persisted)
 let plannerOpen = false;
 let plannerDateKey = 'default'; // 'default' | 'YYYY-MM-DD'
-let plannerSubpanel = null; // null | 'quickfill' | 'copy' | 'dates' | 'groups' | 'paste' | 'options'
+let plannerSubpanel = null; // null | 'quickfill' | 'copy' | 'save-tpl' | 'dates' | 'groups' | 'paste' | 'options'
 let pendingFocusActId = null;
+const plannerUndoStack = [];
 let plannerQuickFillTab = 'recent'; // 'recent' | 'frequent' | 'templates'
 let plannerCopyScope = 'day'; // 'day' | 'schedule' | 'rules' (for Presentation mode Copy to)
 let expandedGroupNotes = new Set();
@@ -2149,17 +2180,19 @@ function segBarHTML(session, rt) {
   const isRegular = session.kind === 'class' && barPlan.mode === 'regular';
   const isClassPres = session.kind === 'class' && barPlan.mode === 'presentations';
   const canDragPresAnn = isClassPres && plannerOpen && !previewMode.active && !IS_DISPLAY && slots.length > 1 && slots[0].kind === 'activity';
-  const hasCustomPreview = previewing && plannerDateKey !== 'default'
+  const showEditMetaBar = plannerOpen && session.kind === 'class' && !previewMode.active && !IS_DISPLAY;
+  const hasCustomPreview = plannerDateKey !== 'default'
     && Boolean(session.data.datedPlans && session.data.datedPlans[plannerDateKey]);
   const previewLabel = plannerDateKey === 'default'
     ? 'Default plan'
     : `${fmtShortISODate(plannerDateKey)}${hasCustomPreview ? '' : ' · inherits Default'}`;
+  const editingLabel = plannerDateKey === 'default' ? 'Default plan' : fmtShortISODate(plannerDateKey);
   const dragHintText = (isRegular && slots.length > 1)
     ? 'Drag dividers to resize'
     : (canDragPresAnn ? 'Drag divider to resize Announcements' : '');
-  const previewBannerHTML = previewing ? `
+  const previewBannerHTML = showEditMetaBar ? `
     <div class="segbar-preview-bar">
-      <span class="segbar-preview-pill">Preview · ${esc(previewLabel)}</span>
+      <span class="segbar-preview-pill ${previewing ? '' : 'is-live'}">${previewing ? `Preview · ${esc(previewLabel)}` : `Editing · ${esc(editingLabel)}`}</span>
       ${dragHintText ? `<span class="unit">${dragHintText}</span>` : ''}
     </div>` : '';
 
@@ -2363,10 +2396,11 @@ function renderQuickPlannerHTML(session) {
             </div>
           </div>` : ''}
 
-        <div class="plan-rows">
+        <div class="plan-rows plan-drag-list" data-drag-kind="speakers">
           ${conf.speakers.map((sp, i) => `
-            <div class="group-edit-card" data-sp="${sp.id}">
+            <div class="group-edit-card plan-drag-item" data-sp="${sp.id}">
               <div class="group-edit-head">
+                <button type="button" class="plan-drag-handle" title="Drag to reorder speaker" aria-label="Drag to reorder speaker">${ICO.grip}</button>
                 <span class="plan-tone-dot" data-tone="${i % 4}"></span>
                 <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Speaker name">
                 <input class="in" data-pfield="sp-title" value="${esc(sp.title)}" placeholder="Talk / thesis title (optional)">
@@ -2416,8 +2450,20 @@ function renderQuickPlannerHTML(session) {
         ${ICO.calendar}
         <input type="date" class="date-picker-input" data-pfield="pick-plan-date" value="${isDated ? plannerDateKey : ''}" aria-label="Pick a specific date">
       </label>
-      ${hasCustomOnDate ? `<button class="btn xs ghost" data-paction="clear-plan-date" title="Revert this date to Default">Clear</button>` : ''}
     </div>`;
+
+  const dateStatusHTML = isDated
+    ? (hasCustomOnDate
+      ? `<div class="plan-date-status is-custom">
+           <span class="plan-date-status-copy"><span class="date-pill-dot ${mode === 'presentations' ? 'pres' : ''}"></span><span><strong>Custom plan</strong> for ${esc(fmtShortISODate(plannerDateKey))}</span></span>
+           <button type="button" class="btn xs ghost" data-paction="clear-plan-date" title="Revert this date back to Default">Revert to Default</button>
+         </div>`
+      : `<div class="plan-date-status">
+           <span class="plan-date-status-copy"><span>Using <strong>Default</strong> plan · any edit below customizes ${esc(fmtShortISODate(plannerDateKey))} only</span></span>
+         </div>`)
+    : `<div class="plan-date-status is-default">
+         <span class="plan-date-status-copy"><span><strong>Default schedule</strong> · applies to all meeting days without a custom plan</span></span>
+       </div>`;
 
   const presDates = presentationDatesFor(cls);
   const effectiveCopyScope = mode === 'presentations'
@@ -2465,22 +2511,29 @@ function renderQuickPlannerHTML(session) {
 
   let modeBody = '';
   if (mode === 'regular') {
+    enforceLastFill(plan.activities);
     const resolvedDurs = regularPlannedDurationsMs(cls, plan);
-    const fixedSum = plan.activities.reduce((s, a) => s + (a.fill ? 0 : (a.min || 0)), 0);
-    const fillIdx = plan.activities.findIndex((a) => a.fill);
-    const restMin = fillIdx >= 0 ? Math.round((resolvedDurs[fillIdx] || 0) / 60000) : 0;
-    const isOver = fixedSum > classDur;
-    const budgetText = fillIdx >= 0
-      ? (isOver
-          ? `<strong>${fixedSum}m</strong> / ${classDur}m · ${fixedSum - classDur}m over`
-          : `${fixedSum}m + ${restMin}m Rest = <strong>${classDur}m</strong>`)
-      : (isOver
-          ? `<strong>${fixedSum}m</strong> / ${classDur}m · ${fixedSum - classDur}m over`
-          : `<strong>${fixedSum}m</strong> of ${classDur}m`);
+    const lastIdx = plan.activities.length - 1;
+    const fixedSum = plan.activities.reduce((s, a, i) => s + (i === lastIdx ? 0 : (a.min || 0)), 0);
+    const restMin = lastIdx >= 0 ? Math.round((resolvedDurs[lastIdx] || 0) / 60000) : 0;
+    const isOver = fixedSum > classDur || (plan.activities.length > 1 && restMin <= 0);
+    const budgetText = fixedSum > classDur
+      ? `<strong>${fixedSum}m</strong> / ${classDur}m · ${fixedSum - classDur}m over`
+      : (plan.activities.length <= 1
+        ? `<strong>${classDur}m</strong>`
+        : `${fixedSum}m + ${restMin}m Rest = <strong>${classDur}m</strong>`);
+
+    const { recentPlans, frequentActivities } = computeHistorySuggestions(cls);
+    const inlineSuggests = frequentActivities.slice(0, 6);
+    let clockCursor = startDateFromHHMM(cls.start).getTime();
+    const rowClocks = resolvedDurs.map((durMs) => {
+      const s = clockCursor;
+      clockCursor += Math.max(0, durMs || 0);
+      return { s, e: clockCursor };
+    });
 
     let quickFillHTML = '';
     if (plannerSubpanel === 'quickfill') {
-      const { recentPlans, frequentActivities } = computeHistorySuggestions(cls);
       const templates = config.activitySets || [];
       let tab = plannerQuickFillTab;
       if (tab === 'recent' && !recentPlans.length) tab = 'frequent';
@@ -2515,6 +2568,26 @@ function renderQuickPlannerHTML(session) {
         </div>`;
     }
 
+    const saveTplHTML = plannerSubpanel === 'save-tpl' ? `
+      <div class="planner-subpanel">
+        <div class="save-tpl-row">
+          <span class="suggest-label">Save as template</span>
+          <input id="save-tpl-name" class="in" type="text" value="${esc(cls.name)} plan" placeholder="Template name">
+          <button type="button" class="btn xs accent-outline" data-paction="confirm-save-template">Save</button>
+          <button type="button" class="btn xs ghost" data-paction="toggle-panel" data-panel="save-tpl">Cancel</button>
+        </div>
+      </div>` : '';
+
+    const inlineSuggestHTML = inlineSuggests.length ? `
+      <div class="plan-row-suggest" aria-label="Frequent activities">
+        <span class="plan-row-suggest-lbl">Quick pick</span>
+        ${inlineSuggests.map((fa) => `
+          <button type="button" class="plan-suggest-chip" data-paction="fill-row-suggest" data-name="${esc(fa.name)}" data-min="${fa.min}" data-fill="${fa.fill ? '1' : '0'}">
+            <span>${esc(fa.name)}</span>
+            <span class="unit">${fa.fill ? 'Rest' : `${fa.min}m`}</span>
+          </button>`).join('')}
+      </div>` : '';
+
     const renderInsertGap = (idx) => {
       const total = plan.activities.length;
       const title = idx === 0
@@ -2531,24 +2604,33 @@ function renderQuickPlannerHTML(session) {
         </div>`;
     };
 
+    const fitBtnHTML = isOver
+      ? `<button type="button" class="btn xs accent-outline" data-paction="fit-plan" title="Scale fixed durations proportionally to fit ${classDur}m">Fit to ${classDur}m</button>`
+      : '';
+
     modeBody = `
       <div class="plan-rows plan-rows-editable">
         ${renderInsertGap(0)}
         ${plan.activities.map((a, i) => `
-          <div class="plan-row" data-act="${a.id}">
-            <button type="button" class="plan-drag-handle" title="Drag to reorder" aria-label="Drag to reorder">${ICO.grip}</button>
+          <div class="plan-row${!(a.name || '').trim() ? ' is-empty' : ''}" data-act="${a.id}">
+            <button type="button" class="plan-drag-handle" title="Drag to reorder (or Alt+↑/↓)" aria-label="Drag to reorder">${ICO.grip}</button>
             <span class="plan-tone-dot" data-tone="${i % 4}" aria-hidden="true"></span>
-            <input class="in plan-name" data-pfield="act-name" value="${esc(a.name)}" placeholder="Activity name" title="Press Enter to insert an activity below">
-            ${a.fill
-              ? `<button class="btn xs btn-fill active" data-paction="toggle-fill" title="Fills remaining class time — click to switch back to fixed minutes">★ Rest · ${Math.round((resolvedDurs[i] || 0) / 60000)}m</button>`
-              : `<span class="plan-min-wrap"><input class="in plan-min" data-pfield="act-min" type="number" min="1" value="${a.min}" title="Press Enter to insert an activity below"><span class="unit">m</span></span>
-                 <button class="btn xs btn-fill ghost" data-paction="toggle-fill" title="Automatically fill the rest of class time">Rest</button>`
+            <input class="in plan-name" data-pfield="act-name" value="${esc(a.name)}" placeholder="Activity name" title="Enter inserts below · Alt+↑/↓ reorders">
+            <span class="plan-clock" title="Planned clock window">${fmtHM(rowClocks[i].s)}–${fmtHM(rowClocks[i].e)}</span>
+            ${i === lastIdx
+              ? `<span class="rest-badge${restMin <= 0 ? ' is-zero' : ''}" title="The last activity automatically fills the remaining class time">Rest · ${restMin}m</span>`
+              : `<span class="plan-min-stepper">
+                   <button type="button" class="plan-step-btn" data-paction="step-act-min" data-delta="-1" title="Decrease 1m (Shift: −5m)" aria-label="Decrease minutes">−</button>
+                   <input class="in plan-min" data-pfield="act-min" type="number" min="1" value="${a.min}" title="Enter inserts below · Alt+↑/↓ reorders">
+                   <span class="unit">m</span>
+                   <button type="button" class="plan-step-btn" data-paction="step-act-min" data-delta="1" title="Increase 1m (Shift: +5m)" aria-label="Increase minutes">+</button>
+                 </span>`
             }
             <div class="row-btn-group">
-              <button class="icon-btn" data-paction="act-up" ${i === 0 ? 'disabled' : ''} title="Move up">${ICO.arrowUp}</button>
-              <button class="icon-btn" data-paction="act-down" ${i === plan.activities.length - 1 ? 'disabled' : ''} title="Move down">${ICO.arrowDown}</button>
+              <button class="icon-btn" data-paction="dup-act" title="Duplicate activity">${ICO.copy}</button>
               <button class="icon-btn del" data-paction="del-act" ${plan.activities.length <= 1 ? 'disabled' : ''} title="Remove">${ICO.x}</button>
             </div>
+            ${inlineSuggestHTML}
           </div>
           ${renderInsertGap(i + 1)}`).join('')}
       </div>
@@ -2560,13 +2642,17 @@ function renderQuickPlannerHTML(session) {
             ${ICO.bolt}<span>Quick Fill</span>
           </button>
           ${copyBtnHTML}
-          <button class="btn xs ghost" data-paction="save-template">Save template</button>
+          <button class="btn xs ghost planner-toggle-btn ${plannerSubpanel === 'save-tpl' ? 'is-open' : ''}" data-paction="toggle-panel" data-panel="save-tpl">Save template</button>
         </div>
-        <span class="planner-budget ${isOver ? 'over' : ''}" title="Drag the white cutout dividers on the bar above to resize">${budgetText}</span>
+        <div class="planner-budget-group">
+          <span class="planner-budget ${isOver ? 'over' : ''}" title="Drag the white cutout dividers on the bar above to resize">${budgetText}</span>
+          ${fitBtnHTML}
+        </div>
       </div>
 
       ${quickFillHTML}
-      ${copyPanelHTML}`;
+      ${copyPanelHTML}
+      ${saveTplHTML}`;
   } else {
     const p = plan.presentations;
     const cap = p.talkMin + p.qaMin;
@@ -2730,13 +2816,14 @@ function renderQuickPlannerHTML(session) {
               <button class="btn xs ghost" data-paction="add-grp" ${p.groups.length >= 15 ? 'disabled' : ''}>${ICO.plus}<span>Group</span></button>
             </div>
           </div>
-          <div class="plan-rows">
+          <div class="plan-rows plan-drag-list" data-drag-kind="groups">
             ${p.groups.map((g, idx) => {
               const hasNotes = Boolean((g.notes || '').trim());
               const notesOpen = hasNotes || expandedGroupNotes.has(g.id);
               return `
-              <div class="group-edit-card" data-grp="${g.id}">
+              <div class="group-edit-card plan-drag-item" data-grp="${g.id}">
                 <div class="group-edit-head">
+                  <button type="button" class="plan-drag-handle" title="Drag to reorder group" aria-label="Drag to reorder group">${ICO.grip}</button>
                   <span class="plan-tone-dot" data-tone="${(idx + (p.announceMin > 0 ? 1 : 0)) % 4}"></span>
                   <input class="in" data-pfield="grp-name" value="${esc(g.name)}" placeholder="Group ${idx + 1}">
                   <input class="in" data-pfield="grp-title" value="${esc(g.title)}" placeholder="Project title (optional)">
@@ -2857,11 +2944,11 @@ function renderQuickPlannerHTML(session) {
           ${datePillsHTML}
         </div>
         <div class="planner-head-right">
-          ${isDated && !hasCustomOnDate ? `<span class="unit">Inherits Default</span>` : ''}
           <button class="btn xs ghost planner-toggle-btn" data-paction="enter-preview" title="Full-screen preview &amp; safe dry run for ${isDated ? esc(fmtShortISODate(plannerDateKey)) : 'Default'} (F)">${ICO.fsEnter}<span>Preview</span></button>
           <button id="btn-close-planner" class="btn xs accent-outline">Done</button>
         </div>
       </div>
+      ${dateStatusHTML}
 
       ${modeBody}
     </div>`;
@@ -3340,7 +3427,38 @@ function renderStage() {
     plannerEl.addEventListener('change', handlePlannerChange);
     plannerEl.addEventListener('input', handlePlannerInput);
     plannerEl.addEventListener('keydown', handlePlannerKeydown);
+    // Keep empty-row suggestion chips clickable before input blur hides the tray
+    plannerEl.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.plan-suggest-chip')) e.preventDefault();
+    });
     bindPlanRowDrag(plannerEl);
+    bindCardDragList(plannerEl, {
+      listSel: '[data-drag-kind="groups"]',
+      itemSel: '.group-edit-card[data-grp]',
+      onReorder: (fromIdx, insertAt) => {
+        const s = currentSession();
+        if (!s || s.kind !== 'class') return;
+        const pl = getEditablePlan(s.data, { mutate: true });
+        const arr = pl.presentations.groups;
+        if (fromIdx < 0 || fromIdx >= arr.length) return;
+        const [moved] = arr.splice(fromIdx, 1);
+        arr.splice(insertAt, 0, moved);
+        refreshAfterConfigChange();
+      },
+    });
+    bindCardDragList(plannerEl, {
+      listSel: '[data-drag-kind="speakers"]',
+      itemSel: '.group-edit-card[data-sp]',
+      onReorder: (fromIdx, insertAt) => {
+        const s = currentSession();
+        if (!s || s.kind !== 'conference') return;
+        const arr = s.data.speakers;
+        if (fromIdx < 0 || fromIdx >= arr.length) return;
+        const [moved] = arr.splice(fromIdx, 1);
+        arr.splice(insertAt, 0, moved);
+        refreshAfterConfigChange();
+      },
+    });
     const synInput = $('#quick-syntax-input');
     if (synInput) {
       synInput.addEventListener('keydown', (e) => {
@@ -3512,10 +3630,88 @@ function applyQuickSyntax(raw) {
     }
   }
   if (!parsed.length) return;
+  pushPlannerUndo(session, 'Quick Fill');
   const plan = getEditablePlan(session.data, { mutate: true });
   plan.mode = 'regular';
-  plan.activities = parsed;
+  plan.activities = enforceLastFill(parsed);
+  plannerSubpanel = null;
   refreshAfterConfigChange();
+  showUndoToast(`Updated plan (${parsed.length} activities)`);
+}
+
+function smartDefaultActMin(cls, plan) {
+  const classDur = sessionDurationMin({ kind: 'class', data: cls });
+  const lastIdx = plan.activities.length - 1;
+  const fixedSum = plan.activities.reduce((s, a, i) => s + (i === lastIdx ? 0 : (a.min || 0)), 0);
+  const rem = classDur - fixedSum;
+  return Math.max(5, Math.min(10, Math.floor(rem / 2) || 5));
+}
+
+function fitRegularPlanToBudget(cls, plan) {
+  const classDur = sessionDurationMin({ kind: 'class', data: cls });
+  enforceLastFill(plan.activities);
+  const fixed = plan.activities.slice(0, -1);
+  if (!fixed.length) return false;
+  const fixedSum = fixed.reduce((s, a) => s + (a.min || 0), 0);
+  if (fixedSum < classDur) return false;
+
+  const restReserve = Math.min(5, Math.max(0, classDur - fixed.length));
+  const targetSum = Math.max(fixed.length, classDur - restReserve);
+
+  const scaled = fixed.map((a) => Math.max(1, Math.round(((a.min || 1) / fixedSum) * targetSum)));
+  let diff = targetSum - scaled.reduce((s, v) => s + v, 0);
+  const order = fixed.map((_, i) => i).sort((a, b) => scaled[b] - scaled[a]);
+  let guard = 0;
+  while (diff !== 0 && guard < 120) {
+    guard += 1;
+    let changed = false;
+    for (const idx of order) {
+      if (diff === 0) break;
+      if (diff > 0) { scaled[idx] += 1; diff -= 1; changed = true; }
+      else if (scaled[idx] > 1) { scaled[idx] -= 1; diff += 1; changed = true; }
+    }
+    if (!changed) break;
+  }
+  fixed.forEach((a, i) => { a.min = scaled[i]; });
+  return true;
+}
+
+function pushPlannerUndo(session, label) {
+  if (!session) return;
+  const snapshot = session.kind === 'class'
+    ? JSON.parse(JSON.stringify({ plan: session.data.plan, datedPlans: session.data.datedPlans || {} }))
+    : JSON.parse(JSON.stringify({ speakers: session.data.speakers, talkMin: session.data.talkMin, qaMin: session.data.qaMin }));
+  plannerUndoStack.push({
+    sessionId: session.id,
+    kind: session.kind,
+    dateKey: plannerDateKey,
+    label,
+    snapshot,
+  });
+  if (plannerUndoStack.length > 20) plannerUndoStack.shift();
+}
+
+function performPlannerUndo() {
+  const entry = plannerUndoStack.pop();
+  if (!entry) return false;
+  const target = findSession(entry.sessionId);
+  if (!target) return false;
+  if (entry.kind === 'class' && target.kind === 'class') {
+    target.data.plan = normalizePlanObj(entry.snapshot.plan);
+    target.data.datedPlans = entry.snapshot.datedPlans || {};
+    plannerDateKey = entry.dateKey || 'default';
+  } else if (entry.kind === 'conference' && target.kind === 'conference') {
+    target.data.speakers = entry.snapshot.speakers;
+    target.data.talkMin = entry.snapshot.talkMin;
+    target.data.qaMin = entry.snapshot.qaMin;
+  }
+  refreshAfterConfigChange({ structural: true });
+  showToast(`Undid: ${entry.label}`);
+  return true;
+}
+
+function showUndoToast(msg) {
+  showToast(msg, { actionLabel: 'Undo', onAction: performPlannerUndo, duration: 5500 });
 }
 
 function handlePlannerClick(e) {
@@ -3554,6 +3750,7 @@ function handlePlannerClick(e) {
     renderStage();
     if (plannerSubpanel === 'quickfill') setTimeout(() => $('#quick-syntax-input')?.focus(), 40);
     else if (plannerSubpanel === 'paste') setTimeout(() => $('#paste-groups-input')?.focus(), 50);
+    else if (plannerSubpanel === 'save-tpl') setTimeout(() => { const el = $('#save-tpl-name'); if (el) { el.focus(); el.select(); } }, 40);
     return;
   }
   if (action === 'set-copy-scope') {
@@ -3569,7 +3766,12 @@ function handlePlannerClick(e) {
     if (action === 'add-sp') {
       conf.speakers.push({ id: uid(), name: `Presenter ${conf.speakers.length + 1}`, title: '', notes: '' });
     } else if (action === 'del-sp' && spId && conf.speakers.length > 1) {
+      const removed = conf.speakers.find((s) => s.id === spId);
+      pushPlannerUndo(session, `remove ${removed ? removed.name : 'speaker'}`);
       conf.speakers = conf.speakers.filter((s) => s.id !== spId);
+      refreshAfterConfigChange();
+      showUndoToast(`Removed ${removed ? removed.name : 'speaker'}`);
+      return;
     } else if ((action === 'sp-up' || action === 'sp-down') && spId) {
       const i = conf.speakers.findIndex((s) => s.id === spId);
       const j = action === 'sp-up' ? i - 1 : i + 1;
@@ -3592,10 +3794,12 @@ function handlePlannerClick(e) {
   }
   if (action === 'clear-plan-date') {
     if (plannerDateKey !== 'default' && cls.datedPlans && cls.datedPlans[plannerDateKey]) {
+      const label = `revert ${fmtShortISODate(plannerDateKey)} to Default`;
+      pushPlannerUndo(session, label);
       delete cls.datedPlans[plannerDateKey];
       renumberGenericGroupsAcrossDates(cls);
-      showToast(`Cleared custom plan for ${fmtShortISODate(plannerDateKey)}`);
       refreshAfterConfigChange();
+      showUndoToast(`Reverted ${fmtShortISODate(plannerDateKey)} to Default`);
     }
     return;
   }
@@ -3604,17 +3808,19 @@ function handlePlannerClick(e) {
     if (!dk || !/^\d{4}-\d{2}-\d{2}$/.test(dk)) return;
     const existing = cls.datedPlans && cls.datedPlans[dk];
     if (existing && existing.mode === 'presentations') {
+      pushPlannerUndo(session, `remove presentations on ${fmtShortISODate(dk)}`);
       delete cls.datedPlans[dk];
       renumberGenericGroupsAcrossDates(cls);
       const remaining = presentationDatesFor(cls);
       if (plannerDateKey === dk && remaining.length) plannerDateKey = remaining[0];
-      showToast(`Removed presentations on ${fmtShortISODate(dk)}`);
+      refreshAfterConfigChange();
+      showUndoToast(`Removed presentations on ${fmtShortISODate(dk)}`);
     } else {
       ensureDatedPresentationPlan(cls, dk);
       plannerDateKey = dk;
       showToast(`Added presentations on ${fmtShortISODate(dk)}`);
+      refreshAfterConfigChange();
     }
-    refreshAfterConfigChange();
     return;
   }
   if (action === 'sched-inc' || action === 'sched-dec') {
@@ -3646,13 +3852,24 @@ function handlePlannerClick(e) {
     return;
   }
 
-  const plan = getEditablePlan(cls, { mutate: true });
   const actEl = btn.closest('[data-act]');
-  const actId = actEl && actEl.dataset.act;
+  const needsAct = Boolean(actEl);
+  let plan, act = null, actIdx = -1;
+  if (needsAct) {
+    const res = resolveEditableActivity(cls, actEl, { mutate: true });
+    plan = res.plan;
+    act = res.act;
+    actIdx = res.idx;
+  } else {
+    plan = getEditablePlan(cls, { mutate: true });
+  }
+  const actId = act ? act.id : (actEl && actEl.dataset.act);
+  let undoToastMsg = null;
 
   if (action === 'set-mode') {
     const nextMode = btn.dataset.mode === 'presentations' ? 'presentations' : 'regular';
     if (plan.mode !== nextMode) {
+      pushPlannerUndo(session, `switch to ${nextMode}`);
       plan.mode = nextMode;
       if (nextMode === 'presentations' && plannerDateKey !== 'default') {
         copyPresRules(cls.plan.presentations, plan.presentations);
@@ -3677,56 +3894,101 @@ function handlePlannerClick(e) {
     const { recentPlans } = computeHistorySuggestions(cls);
     const rp = recentPlans[Number(btn.dataset.idx)];
     if (!rp) return;
-    plan.activities = rp.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: a.fill }));
+    pushPlannerUndo(session, 'load recent plan');
+    plan.activities = enforceLastFill(rp.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: a.fill })));
+    undoToastMsg = 'Loaded recent plan';
   } else if (action === 'quick-add') {
+    const prevRestMin = currentRestMinFor(cls, plan);
     const isFill = btn.dataset.fill === '1';
     const item = { id: uid(), name: btn.dataset.name || 'Activity', min: Math.max(1, Number(btn.dataset.min) || 5), fill: isFill };
     if (isFill) {
-      plan.activities.forEach((a) => { a.fill = false; });
       plan.activities.push(item);
     } else {
-      const fillIdx = plan.activities.findIndex((a) => a.fill);
-      if (fillIdx >= 0) plan.activities.splice(fillIdx, 0, item);
-      else plan.activities.push(item);
+      const insertAt = Math.max(0, plan.activities.length - 1);
+      plan.activities.splice(insertAt, 0, item);
     }
+    enforceLastFill(plan.activities, { prevRestMin });
+  } else if (action === 'fill-row-suggest' && act) {
+    const isFill = btn.dataset.fill === '1';
+    act.name = btn.dataset.name || 'Activity';
+    if (!act.fill) {
+      act.min = isFill ? smartDefaultActMin(cls, plan) : Math.max(1, Number(btn.dataset.min) || 5);
+    }
+    enforceLastFill(plan.activities);
   } else if (action === 'load-template') {
     const tpl = config.activitySets.find((s) => s.id === btn.dataset.tid);
     if (!tpl) return;
-    plan.activities = tpl.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: !!a.fill }));
+    pushPlannerUndo(session, `load "${tpl.name}"`);
+    plan.activities = enforceLastFill(tpl.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: !!a.fill })));
+    undoToastMsg = `Loaded template "${tpl.name}"`;
   } else if (action === 'insert-act') {
+    const prevRestMin = currentRestMinFor(cls, plan);
     const rawIdx = Number(btn.dataset.insertAt);
     const insertAt = Number.isFinite(rawIdx)
       ? Math.max(0, Math.min(plan.activities.length, rawIdx))
       : plan.activities.length;
-    const item = { id: uid(), name: '', min: 10, fill: false };
+    const item = { id: uid(), name: '', min: smartDefaultActMin(cls, plan), fill: false };
     plan.activities.splice(insertAt, 0, item);
+    enforceLastFill(plan.activities, { prevRestMin });
     pendingFocusActId = item.id;
   } else if (action === 'add-act') {
-    const item = { id: uid(), name: '', min: 10, fill: false };
+    const prevRestMin = currentRestMinFor(cls, plan);
+    const item = { id: uid(), name: '', min: smartDefaultActMin(cls, plan), fill: false };
     plan.activities.push(item);
+    enforceLastFill(plan.activities, { prevRestMin });
     pendingFocusActId = item.id;
+  } else if (action === 'step-act-min' && act && !act.fill) {
+    const delta = (Number(btn.dataset.delta) || 0) * (e.shiftKey ? 5 : 1);
+    act.min = Math.max(1, Math.min(240, (act.min || 1) + delta));
+  } else if (action === 'dup-act' && act && actIdx >= 0) {
+    const prevRestMin = currentRestMinFor(cls, plan);
+    const copy = {
+      id: uid(),
+      name: (act.name || '').trim() || 'Activity',
+      min: act.fill ? smartDefaultActMin(cls, plan) : Math.max(1, act.min || 5),
+      fill: false,
+    };
+    plan.activities.splice(actIdx + 1, 0, copy);
+    enforceLastFill(plan.activities, { prevRestMin });
+    pendingFocusActId = copy.id;
   } else if (action === 'del-act' && actId && plan.activities.length > 1) {
+    const removedName = (act && (act.name || '').trim()) || 'Activity';
+    pushPlannerUndo(session, `remove "${removedName}"`);
     plan.activities = plan.activities.filter((a) => a.id !== actId);
-  } else if (action === 'toggle-fill' && actId) {
-    const target = plan.activities.find((a) => a.id === actId);
-    if (!target) return;
-    const nextVal = !target.fill;
-    plan.activities.forEach((a) => { a.fill = false; });
-    target.fill = nextVal;
+    enforceLastFill(plan.activities);
+    undoToastMsg = `Removed "${removedName}"`;
+  } else if (action === 'fit-plan') {
+    const dur = sessionDurationMin(session);
+    pushPlannerUndo(session, `fit to ${dur}m`);
+    if (!fitRegularPlanToBudget(cls, plan)) {
+      plannerUndoStack.pop();
+      return;
+    }
+    undoToastMsg = `Scaled activities to fit ${dur}m`;
   } else if ((action === 'act-up' || action === 'act-down') && actId) {
+    const prevRestMin = currentRestMinFor(cls, plan);
     const i = plan.activities.findIndex((a) => a.id === actId);
     const j = action === 'act-up' ? i - 1 : i + 1;
     if (i >= 0 && j >= 0 && j < plan.activities.length) {
       [plan.activities[i], plan.activities[j]] = [plan.activities[j], plan.activities[i]];
+      enforceLastFill(plan.activities, { prevRestMin });
     }
-  } else if (action === 'save-template') {
-    const name = prompt('Template name:', `${cls.name} plan`);
-    if (!name || !name.trim()) return;
+  } else if (action === 'confirm-save-template') {
+    const nameIn = $('#save-tpl-name');
+    const name = (nameIn ? nameIn.value : '').trim();
+    if (!name) {
+      nameIn?.focus();
+      return;
+    }
     config.activitySets.push({
       id: uid(),
-      name: name.trim(),
-      activities: plan.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: !!a.fill })),
+      name,
+      activities: plan.activities.map((a) => ({ id: uid(), name: (a.name || '').trim() || 'Activity', min: a.min, fill: !!a.fill })),
     });
+    plannerSubpanel = null;
+    refreshAfterConfigChange({ structural: true });
+    showToast(`Saved template "${name}"`);
+    return;
   } else if (action === 'step-pres') {
     const p = plan.presentations;
     const target = btn.dataset.target;
@@ -3768,16 +4030,18 @@ function handlePlannerClick(e) {
     syncSharedPresentationRules(cls, p);
     showToast(`Auto-fit Talk to ${p.talkMin}m across ${targets.length} linked ${targets.length === 1 ? 'day' : 'days'}`);
   } else if (action === 'shuffle-groups') {
+    pushPlannerUndo(session, 'shuffle groups');
     const groups = plan.presentations.groups;
     for (let i = groups.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [groups[i], groups[j]] = [groups[j], groups[i]];
     }
-    showToast('Shuffled presentation order');
+    undoToastMsg = 'Shuffled presentation order';
   } else if (action === 'apply-paste' || action === 'apply-paste-split') {
     const ta = $('#paste-groups-input');
     const lines = (ta ? ta.value : '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     if (!lines.length) return;
+    pushPlannerUndo(session, 'paste group list');
     // Preserve existing titles & intro notes matched by group name across all presentation dates
     const oldByName = new Map();
     const recordGroups = (arr) => (arr || []).forEach((g) => {
@@ -3820,11 +4084,11 @@ function handlePlannerClick(e) {
         }
       });
       plannerSubpanel = 'groups';
-      showToast(`Split ${cursor} groups (${summary.join(' · ')})`);
+      undoToastMsg = `Split ${cursor} groups (${summary.join(' · ')})`;
     } else {
       plan.presentations.groups = lines.slice(0, 15).map(parseLine);
       plannerSubpanel = 'groups';
-      showToast(`Loaded ${plan.presentations.groups.length} groups`);
+      undoToastMsg = `Loaded ${plan.presentations.groups.length} groups`;
     }
   } else if (action === 'grp-up' || action === 'grp-down' || action === 'del-grp') {
     const grpEl = btn.closest('[data-grp]');
@@ -3833,8 +4097,11 @@ function handlePlannerClick(e) {
     const i = groups.findIndex((g) => g.id === grpId);
     if (i < 0) return;
     if (action === 'del-grp' && groups.length > 1) {
+      const removed = groups[i];
+      pushPlannerUndo(session, `remove "${removed.name}"`);
       groups.splice(i, 1);
       if (plannerDateKey !== 'default') renumberGenericGroupsAcrossDates(cls);
+      undoToastMsg = `Removed "${removed.name}"`;
     } else if (action === 'grp-up' && i > 0) {
       [groups[i - 1], groups[i]] = [groups[i], groups[i - 1]];
     } else if (action === 'grp-down' && i < groups.length - 1) {
@@ -3893,6 +4160,7 @@ function handlePlannerClick(e) {
   }
 
   refreshAfterConfigChange();
+  if (undoToastMsg) showUndoToast(undoToastMsg);
 }
 
 function resolveEditableActivity(cls, actEl, { mutate = true } = {}) {
@@ -3938,23 +4206,55 @@ function handlePlannerInput(e) {
   const session = currentSession();
   if (!session || session.kind !== 'class') return;
   const cls = session.data;
-  const { act } = resolveEditableActivity(cls, input.closest('[data-act]'), { mutate: true });
+  const actEl = input.closest('[data-act]');
+  const { act, forked } = resolveEditableActivity(cls, actEl, { mutate: true });
   if (!act) return;
   act.name = input.value;
+  if (actEl) actEl.classList.toggle('is-empty', !input.value.trim());
+  if (forked) {
+    const statusBar = $('#planner-drawer .plan-date-status');
+    if (statusBar) {
+      statusBar.classList.add('is-custom');
+      statusBar.innerHTML = `<span class="plan-date-status-copy"><span class="date-pill-dot"></span><span><strong>Custom plan</strong> for ${esc(fmtShortISODate(plannerDateKey))}</span></span><button type="button" class="btn xs ghost" data-paction="clear-plan-date" title="Revert this date back to Default">Revert to Default</button>`;
+    }
+  }
   markConfigChanged();
   syncActivityNameInStage(cls, act);
 }
 
 function handlePlannerKeydown(e) {
-  if (e.key !== 'Enter') return;
+  if (e.key === 'Enter' && e.target.id === 'save-tpl-name') {
+    e.preventDefault();
+    $('#planner-drawer [data-paction="confirm-save-template"]')?.click();
+    return;
+  }
+
   const input = e.target.closest('input[data-pfield="act-name"], input[data-pfield="act-min"]');
   if (!input) return;
   const session = currentSession();
   if (!session || session.kind !== 'class') return;
+
+  if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    e.preventDefault();
+    const cls = session.data;
+    const { plan, act, idx } = resolveEditableActivity(cls, input.closest('[data-act]'), { mutate: true });
+    if (!act || idx < 0) return;
+    const j = e.key === 'ArrowUp' ? idx - 1 : idx + 1;
+    if (j < 0 || j >= plan.activities.length) return;
+    const prevRestMin = currentRestMinFor(cls, plan);
+    [plan.activities[idx], plan.activities[j]] = [plan.activities[j], plan.activities[idx]];
+    enforceLastFill(plan.activities, { prevRestMin });
+    pendingFocusActId = act.id;
+    refreshAfterConfigChange();
+    return;
+  }
+
+  if (e.key !== 'Enter') return;
   e.preventDefault();
   const cls = session.data;
   const { plan, act, idx } = resolveEditableActivity(cls, input.closest('[data-act]'), { mutate: true });
   if (!act || idx < 0) return;
+  const prevRestMin = currentRestMinFor(cls, plan);
 
   if (input.dataset.pfield === 'act-name') {
     act.name = input.value.trim() || 'Activity';
@@ -3962,10 +4262,82 @@ function handlePlannerKeydown(e) {
     act.min = Math.max(1, Math.round(Number(input.value) || 1));
   }
 
-  const item = { id: uid(), name: '', min: 10, fill: false };
+  const item = { id: uid(), name: '', min: smartDefaultActMin(cls, plan), fill: false };
   plan.activities.splice(idx + 1, 0, item);
+  enforceLastFill(plan.activities, { prevRestMin });
   pendingFocusActId = item.id;
   refreshAfterConfigChange();
+}
+
+function bindCardDragList(root, { listSel, itemSel, onReorder }) {
+  if (!root) return;
+  root.querySelectorAll(listSel).forEach((list) => {
+    list.addEventListener('pointerdown', (e) => {
+      const handle = e.target.closest('.plan-drag-handle');
+      if (!handle) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const item = handle.closest(itemSel);
+      const items = [...list.querySelectorAll(itemSel)];
+      if (!item || items.length < 2) return;
+
+      e.preventDefault();
+      const fromIdx = items.indexOf(item);
+      const startY = e.clientY;
+      const mids = items.map((el) => {
+        const b = el.getBoundingClientRect();
+        return b.top + b.height / 2;
+      });
+      let dragging = false;
+      let dropIdx = fromIdx;
+
+      const updateIndicator = (clientY) => {
+        let nextDrop = items.length;
+        for (let i = 0; i < mids.length; i++) {
+          if (clientY < mids[i]) { nextDrop = i; break; }
+        }
+        dropIdx = nextDrop;
+        const isNoOp = dropIdx === fromIdx || dropIdx === fromIdx + 1;
+        items.forEach((el, idx) => {
+          el.classList.toggle('is-drop-before', !isNoOp && dropIdx === idx);
+          el.classList.toggle('is-drop-after', !isNoOp && dropIdx === items.length && idx === items.length - 1);
+        });
+      };
+
+      try { handle.setPointerCapture(e.pointerId); } catch { /* noop */ }
+
+      const onMove = (ev) => {
+        const dy = ev.clientY - startY;
+        if (!dragging && Math.abs(dy) < 4) return;
+        if (!dragging) {
+          dragging = true;
+          item.classList.add('is-dragging');
+        }
+        item.style.transform = `translateY(${dy}px) scale(1.01)`;
+        updateIndicator(ev.clientY);
+      };
+
+      const finish = (commit) => {
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onCancel);
+        try { handle.releasePointerCapture(e.pointerId); } catch { /* noop */ }
+        item.classList.remove('is-dragging');
+        item.style.transform = '';
+        items.forEach((el) => el.classList.remove('is-drop-before', 'is-drop-after'));
+        if (commit && dragging && dropIdx !== fromIdx && dropIdx !== fromIdx + 1) {
+          const insertAt = dropIdx > fromIdx ? dropIdx - 1 : dropIdx;
+          onReorder(fromIdx, insertAt, list);
+        }
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onCancel);
+    });
+  });
 }
 
 function bindPlanRowDrag(plannerEl) {
@@ -4037,9 +4409,11 @@ function bindPlanRowDrag(plannerEl) {
         if (session && session.kind === 'class') {
           const plan = getEditablePlan(session.data, { mutate: true });
           if (fromIdx >= 0 && fromIdx < plan.activities.length) {
+            const prevRestMin = currentRestMinFor(session.data, plan);
             const [moved] = plan.activities.splice(fromIdx, 1);
             const insertAt = dropIdx > fromIdx ? dropIdx - 1 : dropIdx;
             plan.activities.splice(insertAt, 0, moved);
+            enforceLastFill(plan.activities, { prevRestMin });
             refreshAfterConfigChange();
           }
         }
@@ -5527,27 +5901,27 @@ function renderSettings() {
 
   const setsList = $('#sets-list');
   setsList.innerHTML = config.activitySets.map((s) => {
-    const total = s.activities.reduce((sum, a) => sum + (a.fill ? 0 : (a.min || 0)), 0);
-    const hasFill = s.activities.some((a) => a.fill);
+    enforceLastFill(s.activities);
+    const total = s.activities.reduce((sum, a, idx) => sum + (idx === s.activities.length - 1 ? 0 : (a.min || 0)), 0);
     const isOpen = expandedTemplateIds.has(s.id);
     return `
       <div class="set-card" data-set="${s.id}">
         <div class="set-head">
           <input class="in set-name" data-field="set-name" value="${esc(s.name)}" placeholder="Template name">
-          <span class="set-total">${s.activities.length} items · ${total}m${hasFill ? ' + Rest' : ''}</span>
+          <span class="set-total">${s.activities.length} items · ${s.activities.length > 1 ? `${total}m + Rest` : 'Rest'}</span>
           <button type="button" class="btn xs ${isOpen ? 'accent-outline' : 'ghost'}" data-action="toggle-set-edit">${isOpen ? 'Done' : 'Edit'}</button>
           <button type="button" class="icon-btn" data-action="del-set" title="Delete template">${ICO.x}</button>
         </div>
         ${isOpen ? `
-          <div class="set-acts">
+          <div class="set-acts plan-drag-list" data-drag-kind="template" data-set-id="${s.id}">
             ${s.activities.map((a, i) => `
-              <div class="plan-row" data-act="${a.id}">
+              <div class="plan-row plan-drag-item" data-act="${a.id}">
+                <button type="button" class="plan-drag-handle" title="Drag to reorder" aria-label="Drag to reorder">${ICO.grip}</button>
                 <span class="plan-tone-dot" data-tone="${i % 4}" aria-hidden="true"></span>
                 <input class="in plan-name" data-field="act-name" value="${esc(a.name)}" placeholder="Activity name">
-                ${a.fill
-                  ? `<button type="button" class="btn xs btn-fill active" data-action="set-toggle-fill" title="Click to switch back to fixed minutes">★ Rest</button>`
-                  : `<span class="plan-min-wrap"><input class="in plan-min" data-field="act-min" type="number" min="1" value="${a.min}"><span class="unit">m</span></span>
-                     <button type="button" class="btn xs btn-fill ghost" data-action="set-toggle-fill" title="Fill remaining class time">Rest</button>`
+                ${i === s.activities.length - 1
+                  ? `<span class="rest-badge" title="The last activity automatically fills the remaining class time">Rest</span>`
+                  : `<span class="plan-min-wrap"><input class="in plan-min" data-field="act-min" type="number" min="1" value="${a.min}"><span class="unit">m</span></span>`
                 }
                 <div class="row-btn-group">
                   <button type="button" class="icon-btn" data-action="act-up" title="Move up" ${i === 0 ? 'disabled' : ''}>${ICO.arrowUp}</button>
@@ -5561,6 +5935,19 @@ function renderSettings() {
           </div>` : ''}
       </div>`;
   }).join('') || '<p class="muted">No saved templates yet. Create one here or click <strong>Save template</strong> inside Quick Plan.</p>';
+
+  bindCardDragList(setsList, {
+    listSel: '[data-drag-kind="template"]',
+    itemSel: '.plan-row[data-act]',
+    onReorder: (fromIdx, insertAt, list) => {
+      const tpl = config.activitySets.find((s) => s.id === list.dataset.setId);
+      if (!tpl || fromIdx < 0 || fromIdx >= tpl.activities.length) return;
+      const [moved] = tpl.activities.splice(fromIdx, 1);
+      tpl.activities.splice(insertAt, 0, moved);
+      enforceLastFill(tpl.activities);
+      refreshAfterConfigChange({ structural: true });
+    },
+  });
 
   const dataSum = $('#data-summary');
   if (dataSum) {
@@ -5597,20 +5984,16 @@ function handleSettingsClick(e) {
     return;
   } else if (action === 'add-act' && set) {
     set.activities.push({ id: uid(), name: 'New activity', min: 10, fill: false });
+    enforceLastFill(set.activities);
   } else if (action === 'del-act' && set && actEl && set.activities.length > 1) {
     set.activities = set.activities.filter((a) => a.id !== actEl.dataset.act);
-  } else if (action === 'set-toggle-fill' && set && actEl) {
-    const a = set.activities.find((x) => x.id === actEl.dataset.act);
-    if (a) {
-      const next = !a.fill;
-      set.activities.forEach((x) => { x.fill = false; });
-      a.fill = next;
-    }
+    enforceLastFill(set.activities);
   } else if ((action === 'act-up' || action === 'act-down') && set && actEl) {
     const i = set.activities.findIndex((a) => a.id === actEl.dataset.act);
     const j = action === 'act-up' ? i - 1 : i + 1;
     if (i >= 0 && j >= 0 && j < set.activities.length) {
       [set.activities[i], set.activities[j]] = [set.activities[j], set.activities[i]];
+      enforceLastFill(set.activities);
     }
   } else if (action === 'del-set' && set) {
     e.stopPropagation();
@@ -5688,14 +6071,28 @@ const GIST_FILENAME = 'class-timer-data.json';
 const GIST_MARKER = 'class-timer-sync-data-v1';
 
 let toastTimer = null;
-function showToast(msg, isError = false) {
+function showToast(msg, optsOrIsError = false) {
   const el = $('#sync-toast');
   if (!el || IS_DISPLAY) return;
-  el.textContent = msg;
+  const opts = typeof optsOrIsError === 'boolean' ? { isError: optsOrIsError } : (optsOrIsError || {});
+  const { isError = false, actionLabel = '', onAction = null, duration = null } = opts;
   el.classList.toggle('is-error', !!isError);
+  if (actionLabel && typeof onAction === 'function') {
+    el.classList.add('has-action');
+    el.innerHTML = `<span class="toast-msg">${esc(msg)}</span><button type="button" class="toast-action">${esc(actionLabel)}</button>`;
+    el.querySelector('.toast-action')?.addEventListener('click', () => {
+      clearTimeout(toastTimer);
+      el.classList.add('hidden');
+      onAction();
+    }, { once: true });
+  } else {
+    el.classList.remove('has-action');
+    el.textContent = msg;
+  }
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 4200 : 2800);
+  const ms = duration ?? (isError ? 4200 : 2800);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
 // Extracts a GitHub Gist hex ID from either a full URL
@@ -7694,6 +8091,11 @@ function init() {
       return;
     }
     if (e.target.closest('input, select, textarea')) return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && plannerOpen && plannerUndoStack.length) {
+      e.preventDefault();
+      performPlannerUndo();
+      return;
+    }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     const k = e.key;

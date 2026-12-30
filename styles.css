@@ -186,17 +186,45 @@ button, label, input, select, textarea { touch-action: manipulation; }
   bottom: 1.25rem;
   left: 50%;
   transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
   background: var(--panel-bg);
   color: var(--text);
   border: 1px solid rgba(52, 211, 153, 0.45);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
   border-radius: 999px;
-  padding: 0.55rem 1.1rem;
-  font-size: 0.86rem;
+  padding: 0.5rem 1.05rem;
+  font-size: 0.85rem;
   font-weight: 600;
   z-index: 80;
   pointer-events: none;
   transition: opacity 0.2s ease;
+  max-width: calc(100vw - 1.5rem);
+}
+
+.toast.has-action {
+  pointer-events: auto;
+  padding-right: 0.55rem;
+}
+
+.toast-action {
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--cyan);
+  background: rgba(6, 182, 212, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.42);
+  border-radius: 999px;
+  padding: 0.2rem 0.68rem;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+  white-space: nowrap;
+}
+
+.toast-action:hover {
+  background: rgba(6, 182, 212, 0.3);
+  color: var(--text);
 }
 
 .toast.hidden { display: none; }
@@ -1163,6 +1191,7 @@ body.no-aura .card::before { opacity: 0 !important; }
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  height: 1.65rem;
   margin-bottom: 0.28rem;
 }
 
@@ -1178,6 +1207,13 @@ body.no-aura .card::before { opacity: 0 !important; }
   color: var(--cyan);
   background: rgba(6, 182, 212, 0.14);
   border: 1px solid rgba(34, 211, 238, 0.38);
+  white-space: nowrap;
+}
+
+.segbar-preview-pill.is-live {
+  color: var(--muted);
+  background: var(--surface-soft);
+  border-color: var(--card-border);
 }
 
 .segbar-wrap.is-preview .seg,
@@ -2234,12 +2270,267 @@ body.no-color-arc .plan-tone-dot[data-tone] { --seg-c1: var(--pal-u-a, #7c3aed);
   gap: 0.25rem;
 }
 
-.plan-row .plan-min {
-  width: 4.1rem;
+.plan-min-wrap .plan-min {
+  width: 4rem;
   min-height: 2rem;
   padding: 0.25rem 0.45rem;
+  background: var(--surface);
+  border-color: var(--card-border);
+}
+
+.plan-row .plan-min {
+  width: 3.1rem;
+  min-height: 1.85rem;
+  padding: 0.2rem 0.25rem;
   text-align: center;
   font-variant-numeric: tabular-nums;
+  background: transparent;
+  border-color: transparent;
+  -moz-appearance: textfield;
+}
+
+.plan-row .plan-min::-webkit-outer-spin-button,
+.plan-row .plan-min::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.plan-row .plan-min:focus {
+  background: var(--surface-soft);
+  border-color: var(--card-border);
+}
+
+.plan-clock {
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  opacity: 0.78;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 0 0.15rem;
+}
+
+@media (max-width: 520px) {
+  .plan-clock { display: none; }
+}
+
+.plan-min-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.08rem;
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: 0.58rem;
+  padding: 0.06rem 0.14rem;
+  flex-shrink: 0;
+}
+
+.plan-min-stepper .unit {
+  font-size: 0.74rem;
+  margin-right: 0.14rem;
+}
+
+.plan-step-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.92rem;
+  font-weight: 700;
+  line-height: 1;
+  width: 1.65rem;
+  height: 1.78rem;
+  border-radius: 0.42rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+
+.plan-step-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.plan-step-btn:active {
+  background: rgba(139, 92, 246, 0.22);
+  color: var(--text);
+}
+
+/* Inline frequent-activity suggestion tray inside focused empty rows */
+.plan-row-suggest {
+  display: none;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.34rem;
+  padding: 0.38rem 0.15rem 0.12rem 1.75rem;
+  border-top: 1px dashed var(--card-border);
+  margin-top: 0.18rem;
+}
+
+.plan-row.is-empty:focus-within .plan-row-suggest {
+  display: flex;
+}
+
+.plan-row-suggest-lbl {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-right: 0.15rem;
+}
+
+.plan-suggest-chip {
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: 999px;
+  padding: 0.18rem 0.56rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.plan-suggest-chip:hover {
+  border-color: rgba(34, 211, 238, 0.55);
+  background: rgba(6, 182, 212, 0.12);
+}
+
+.plan-suggest-chip .unit {
+  font-size: 0.69rem;
+}
+
+.rest-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  border-radius: 999px;
+  padding: 0.22rem 0.72rem;
+  min-height: 1.92rem;
+  font-size: 0.77rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.38);
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.rest-badge.is-zero {
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: var(--red);
+}
+
+/* Dated-plan inheritance / custom status strip (always rendered in Edit mode to avoid vertical jump) */
+.plan-date-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  flex-wrap: nowrap;
+  height: 2.45rem;
+  padding: 0 0.7rem;
+  border-radius: 0.65rem;
+  font-size: 0.76rem;
+  background: var(--surface-soft);
+  border: 1px dashed var(--card-border);
+  color: var(--muted);
+}
+
+.plan-date-status .btn.xs {
+  min-height: 1.7rem;
+  padding: 0.16rem 0.58rem;
+  font-size: 0.74rem;
+}
+
+.plan-date-status.is-default {
+  border-style: solid;
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+html.light .plan-date-status.is-default {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.plan-date-status.is-custom {
+  border-style: solid;
+  border-color: rgba(139, 92, 246, 0.42);
+  background: rgba(139, 92, 246, 0.1);
+  color: var(--text);
+}
+
+.plan-date-status-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-date-status .btn {
+  flex-shrink: 0;
+}
+
+/* Budget pill + one-click Fit / Fill rest cluster */
+.planner-budget-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  flex-wrap: wrap;
+}
+
+/* Generic drag-reorder state for Presentations, Conferences & Saved Templates */
+.plan-drag-list {
+  position: relative;
+}
+
+.plan-drag-item.is-dragging {
+  position: relative;
+  z-index: 6;
+  border-color: rgba(34, 211, 238, 0.75) !important;
+  background: var(--panel-bg) !important;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(34, 211, 238, 0.35);
+  transition: none !important;
+  pointer-events: none;
+}
+
+.plan-drag-item.is-drop-before {
+  box-shadow: inset 0 2.5px 0 var(--cyan);
+}
+
+.plan-drag-item.is-drop-after {
+  box-shadow: inset 0 -2.5px 0 var(--cyan);
+}
+
+/* Inline Save Template row */
+.save-tpl-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.save-tpl-row .in {
+  flex: 1;
+  min-width: 11rem;
+  min-height: 2rem;
+  padding: 0.3rem 0.58rem;
 }
 
 .btn-fill {
