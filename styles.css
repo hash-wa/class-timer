@@ -91,7 +91,7 @@ button, label, input, select, textarea { touch-action: manipulation; }
 .ico-brand {
   width: 1.25rem;
   height: 1.25rem;
-  color: var(--accent-a);
+  color: var(--ui-accent);
 }
 
 .ico-sm { width: 0.92rem; height: 0.92rem; }

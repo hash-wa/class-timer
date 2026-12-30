@@ -6,7 +6,7 @@
       <stop offset="100%" stop-color="#06b6d4"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="112" fill="#0b1020"/>
+  <rect width="512" height="512" rx="112" fill="#070a12"/>
   <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="url(#g)" stroke-width="14" opacity="0.5"/>
   <path d="M196 92h120M256 92v48" stroke="url(#g)" stroke-width="26" stroke-linecap="round"/>
   <circle cx="256" cy="284" r="144" fill="none" stroke="url(#g)" stroke-width="28"/>

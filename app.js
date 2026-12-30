@@ -2278,6 +2278,7 @@ function renderDisplayMirror(msg) {
   const stage = $('#stage');
   const p = msg.payload;
   if (!p) {
+    updateFavicon('normal');
     if (displayLastStructKey !== 'empty') {
       displayLastStructKey = 'empty';
       displayLastSegSig = '';
@@ -2285,6 +2286,14 @@ function renderDisplayMirror(msg) {
     }
     return;
   }
+
+  const dispFavState = p.rtDone ? 'done'
+    : /\bstate-paused\b/.test(p.cardState) ? 'paused'
+    : /\bstate-overdue\b/.test(p.cardState) ? 'overdue'
+    : /\bstate-warning\b/.test(p.cardState) ? 'warning'
+    : /\bstate-qa\b/.test(p.cardState) ? 'qa'
+    : 'normal';
+  updateFavicon(dispFavState);
 
   const viewMode = p.rtDone ? 'done' : (p.rtPhase === 'ready' ? 'ready' : (p.rtIndex === -1 ? 'pre' : 'activity'));
   const structKey = `${viewMode}|${p.sessionKind}|${p.sessionName}|${p.slotTitle || ''}|${p.graceSec != null ? 'grace' : 'meta'}`;
@@ -5894,6 +5903,7 @@ function updateDynamic() {
   const session = currentSession();
   if (!session) {
     if (document.title !== 'Class Timer') document.title = 'Class Timer';
+    updateFavicon('normal');
     return;
   }
 
@@ -5916,7 +5926,7 @@ function updateDynamic() {
 
   if (rt.done) {
     if (card) card.classList.add('state-done');
-    title = isDryRunPreview(session) ? `Dry Run ✓ · ${session.data.name}` : `✓ ${session.data.name}`;
+    title = isDryRunPreview(session) ? `Dry Run Done · ${session.data.name}` : `Done · ${session.data.name}`;
   } else if (rt.index === -1) {
     const preRem = $('#pre-remaining');
     if (isDryRunPreview(session)) {
@@ -6059,11 +6069,11 @@ function updateDynamic() {
           renderBigDur(big, remaining);
           if (warning) big.classList.add('warn');
           else if (slot.kind === 'presentation' && rt.phase === 'qa') big.classList.add('qa-tone');
-          title = `${isPaused ? '⏸ ' : ''}${fmtDur(remaining)} · ${slot.name}${slot.kind === 'presentation' && rt.phase === 'qa' ? ' Q&A' : ''}`;
+          title = `${isPaused ? 'Paused · ' : ''}${fmtDur(remaining)} · ${slot.name}${slot.kind === 'presentation' && rt.phase === 'qa' ? ' Q&A' : ''}`;
         } else {
           renderBigDur(big, -remaining, '+');
           big.classList.add('over');
-          title = `${isPaused ? '⏸ ' : '⏰ '}+${fmtDur(-remaining)} · ${slot.name}`;
+          title = `${isPaused ? 'Paused · ' : ''}+${fmtDur(-remaining)} · ${slot.name}`;
         }
       }
 
@@ -6505,6 +6515,14 @@ function updateDynamic() {
       }
     }
   }
+
+  const favState = rt.done ? 'done'
+    : (rt.index >= 0 && isPaused) ? 'paused'
+    : (rt.index >= 0 && overdue) ? 'overdue'
+    : (rt.index >= 0 && warning) ? 'warning'
+    : (rt.index >= 0 && slots[rt.index]?.kind === 'presentation' && rt.phase === 'qa') ? 'qa'
+    : 'normal';
+  updateFavicon(favState);
 
   if (document.title !== title) document.title = title;
   positionSegTimes();
@@ -8102,6 +8120,55 @@ function applyBarPaletteVars(pal) {
     s.setProperty('--accent-text-light', pal.ui.textLight);
   }
   document.body.dataset.barPalette = pal.id;
+  updateFavicon();
+}
+
+let lastFaviconState = 'normal';
+let lastFaviconKey = '';
+
+function updateFavicon(state = lastFaviconState) {
+  lastFaviconState = state || 'normal';
+  const pal = resolvedBarPalette();
+  const isLight = prefs.theme === 'light';
+  const key = `${isLight ? 'L' : 'D'}|${pal.id}|${lastFaviconState}`;
+  if (key === lastFaviconKey) return;
+  lastFaviconKey = key;
+
+  let [c1, c2] = pal.uniform;
+  if (lastFaviconState === 'overdue') [c1, c2] = ['#e11d48', '#fb7185'];
+  else if (lastFaviconState === 'warning') [c1, c2] = ['#ea580c', '#fbbf24'];
+  else if (lastFaviconState === 'qa') [c1, c2] = ['#0284c7', '#22d3ee'];
+  else if (lastFaviconState === 'done') [c1, c2] = ['#059669', '#34d399'];
+
+  const bg = isLight ? '#f8fafc' : '#070a12';
+  const fg = isLight ? '#0f172a' : '#eef2fa';
+  let glyph = `<path d="M32 25v11l7 4" fill="none" stroke="${fg}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+  if (lastFaviconState === 'paused') {
+    glyph = `<rect x="25.5" y="28" width="4.4" height="15" rx="1.6" fill="${fg}"/><rect x="34.1" y="28" width="4.4" height="15" rx="1.6" fill="${fg}"/>`;
+  } else if (lastFaviconState === 'done') {
+    glyph = `<path d="M23.5 36l5.8 5.8L41.5 29" fill="none" stroke="${fg}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (lastFaviconState === 'overdue') {
+    const alertFg = isLight ? '#e11d48' : '#fb7185';
+    glyph = `<line x1="32" y1="26.5" x2="32" y2="37.5" stroke="${alertFg}" stroke-width="4.4" stroke-linecap="round"/><circle cx="32" cy="43.2" r="2.4" fill="${alertFg}"/>`;
+  }
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">`
+    + `<defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>`
+    + `<rect width="64" height="64" rx="15" fill="${bg}"/>`
+    + `<rect x="3" y="3" width="58" height="58" rx="12" fill="none" stroke="url(#g)" stroke-width="2.4" opacity="${isLight ? '0.65' : '0.55'}"/>`
+    + `<path d="M24 11h16M32 11v6" stroke="url(#g)" stroke-width="3.6" stroke-linecap="round"/>`
+    + `<circle cx="32" cy="35.5" r="18" fill="none" stroke="url(#g)" stroke-width="4"/>`
+    + glyph
+    + `</svg>`;
+
+  let link = document.querySelector('link[rel="icon"]');
+  if (!link) {
+    link = document.createElement('link');
+    link.rel = 'icon';
+    document.head.appendChild(link);
+  }
+  link.type = 'image/svg+xml';
+  link.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
 function resolvedBarStyle(dateStr = isoDateKey()) {
@@ -8821,6 +8888,7 @@ function applyTheme() {
   if (meta) meta.content = prefs.theme === 'light' ? '#edf1f8' : '#070a12';
   const btn = $('#btn-theme');
   if (btn) btn.innerHTML = prefs.theme === 'light' ? ICO.moon : ICO.sun;
+  updateFavicon();
 }
 
 function setTheme(theme) {
