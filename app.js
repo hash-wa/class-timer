@@ -506,6 +506,7 @@ function defaultPrefs() {
     theme: 'dark',
     keepAwake: true,
     dimFs: false,
+    qtRecentLabels: [],
   };
 }
 
@@ -7746,13 +7747,67 @@ function openQuickTimer() {
   renderQuickTimer();
 }
 
-function closeQuickTimer() {
+function minimizeQuickTimer() {
+  const wasActive = qt.running || !qtIsPristine();
   qt.open = false;
   qt.expanded = false;
   $('#quick-timer-overlay')?.classList.remove('qt-is-expanded');
   $('#qt-panel')?.classList.remove('is-expanded');
   $('#quick-timer-overlay')?.classList.add('hidden');
   updateQuickTimerDynamic();
+  if (wasActive && qt.running) showToast('Quick Timer running in top bar');
+}
+
+function stopAndCloseQuickTimer() {
+  dismissActiveAlert('qt');
+  qt.open = false;
+  qt.expanded = false;
+  qt.editing = false;
+  qt.running = false;
+  qt.startedAt = null;
+  qt.remainingMs = qt.totalMs;
+  qt.warned = false;
+  qt.beeped = false;
+  $('#quick-timer-overlay')?.classList.remove('qt-is-expanded');
+  $('#qt-panel')?.classList.remove('is-expanded');
+  $('#quick-timer-overlay')?.classList.add('hidden');
+  updateQuickTimerDynamic();
+}
+
+function qtRememberLabel(name) {
+  const clean = (name || '').trim();
+  if (!clean || clean.toLowerCase() === 'quick timer') return;
+  const defaults = ['break', 'pair-share', 'quiz', 'stretch'];
+  if (defaults.includes(clean.toLowerCase())) return;
+  const list = Array.isArray(prefs.qtRecentLabels) ? prefs.qtRecentLabels.slice() : [];
+  const next = [clean, ...list.filter((x) => String(x).toLowerCase() !== clean.toLowerCase())].slice(0, 4);
+  prefs.qtRecentLabels = next;
+  savePrefs();
+}
+
+function qtLabelSuggestions() {
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const name = String(raw || '').trim();
+    if (!name) return;
+    const k = name.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push(name);
+  };
+
+  // 1. Core quick-timer labels
+  ['Break', 'Pair-Share', 'Quiz', 'Stretch'].forEach(push);
+  // 2. Recently typed custom Quick Timer labels
+  if (Array.isArray(prefs.qtRecentLabels)) prefs.qtRecentLabels.forEach(push);
+  // 3. Activities from user's configured classes & run history
+  const activeCls = currentSession()?.kind === 'class' ? currentSession().data : null;
+  computeHistorySuggestions(activeCls).frequentActivities.forEach((fa) => push(fa.name));
+  for (const cls of config.classes) {
+    (cls.plan?.activities || []).forEach((a) => push(a.name));
+  }
+  return out.slice(0, 7);
 }
 
 function qtSetDuration(min, { autoStart = false } = {}) {
@@ -7763,6 +7818,7 @@ function qtSetDuration(min, { autoStart = false } = {}) {
   qt.warned = false;
   qt.beeped = false;
   if (autoStart) {
+    qtRememberLabel(qt.label);
     qt.startedAt = Date.now();
     qt.running = true;
     qt.editing = false;
@@ -7773,13 +7829,17 @@ function qtSetDuration(min, { autoStart = false } = {}) {
   renderQuickTimer();
 }
 
-function qtSetLabel(name) {
+function qtSetLabel(name, { syncInput = true } = {}) {
   qt.label = (name || '').trim() || 'Quick Timer';
-  const titleIn = $('#qt-title-in');
-  if (titleIn && document.activeElement !== titleIn) titleIn.value = qt.label;
+  const titleEl = $('#qt-title-display');
+  if (titleEl) titleEl.textContent = qt.label;
+  if (syncInput) {
+    const labelIn = $('#qt-label-in');
+    if (labelIn && document.activeElement !== labelIn) labelIn.value = qt.label;
+  }
   const barName = $('#qt-bar-name');
   if (barName) barName.textContent = qt.label;
-  document.querySelectorAll('#qt-body .qt-chip').forEach((chip) => {
+  document.querySelectorAll('#qt-body .qt-chip[data-qt-label]').forEach((chip) => {
     chip.classList.toggle('active', chip.dataset.qtLabel.toLowerCase() === qt.label.toLowerCase());
   });
 }
@@ -7791,6 +7851,7 @@ function qtTogglePause() {
     qt.startedAt = null;
     dismissActiveAlert('qt');
   } else {
+    qtRememberLabel(qt.label);
     qt.startedAt = Date.now();
     qt.running = true;
     qt.editing = false;
@@ -7844,7 +7905,7 @@ function renderQuickTimer() {
   const body = $('#qt-body');
   if (!body) return;
   const presets = [1, 2, 3, 5, 10, 15];
-  const labelPresets = ['Break', 'Pair-Share', 'Quiz', 'Stretch'];
+  const labelSuggestions = qtLabelSuggestions();
   const activeMin = Math.max(1, Math.round(qt.totalMs / 60000));
   const isPristine = qtIsPristine();
   const showSetup = isPristine || qt.editing;
@@ -7856,8 +7917,8 @@ function renderQuickTimer() {
   overlay?.classList.toggle('qt-is-expanded', qt.expanded);
   panel?.classList.toggle('is-expanded', qt.expanded);
 
-  const titleIn = $('#qt-title-in');
-  if (titleIn && document.activeElement !== titleIn) titleIn.value = qt.label;
+  const titleEl = $('#qt-title-display');
+  if (titleEl) titleEl.textContent = qt.label || 'Quick Timer';
 
   const editBtn = $('#btn-qt-edit');
   if (editBtn) {
@@ -7865,6 +7926,17 @@ function renderQuickTimer() {
     editBtn.classList.toggle('accent-outline', qt.editing);
     editBtn.classList.toggle('ghost', !qt.editing);
     editBtn.textContent = qt.editing ? 'Done' : 'Edit';
+  }
+
+  const minBtn = $('#btn-qt-minimize');
+  if (minBtn) {
+    minBtn.classList.toggle('hidden', isPristine);
+  }
+
+  const closeBtn = $('#btn-close-qt');
+  if (closeBtn) {
+    closeBtn.title = isPristine ? 'Close (Esc)' : 'Stop and close Quick Timer';
+    closeBtn.setAttribute('aria-label', isPristine ? 'Close Quick Timer' : 'Stop and close Quick Timer');
   }
 
   const expBtn = $('#btn-qt-expand');
@@ -7875,10 +7947,15 @@ function renderQuickTimer() {
 
   const setupHTML = showSetup ? `
     <div class="qt-setup">
-      <div class="qt-label-chips" aria-label="Quick labels">
-        ${labelPresets.map((lbl) => `
+      <div class="qt-label-input-wrap">
+        ${ICO.edit}
+        <input id="qt-label-in" class="in qt-label-in" type="text" value="${esc(qt.label)}" placeholder="Activity name (e.g., Break, Lab, Quiz…)" aria-label="Quick Timer activity name">
+      </div>
+      <div class="qt-label-chips" aria-label="Activity suggestions">
+        ${labelSuggestions.map((lbl) => `
           <button type="button" class="qt-chip${qt.label.toLowerCase() === lbl.toLowerCase() ? ' active' : ''}" data-qt-label="${esc(lbl)}">${esc(lbl)}</button>
         `).join('')}
+        <button type="button" class="qt-chip is-custom" data-qt-custom="1" title="Type a custom activity name">${ICO.plus}<span>Custom</span></button>
       </div>
       <div class="qt-dur-row">
         <div class="qt-presets" aria-label="Duration presets">
@@ -7895,6 +7972,10 @@ function renderQuickTimer() {
         </span>
       </div>
     </div>` : '';
+
+  const footHint = isPristine
+    ? 'Runs independently of your class timer · × stops and closes'
+    : 'Click − to minimize to the top bar · × stops and closes';
 
   body.innerHTML = `
     <div class="qt-wrap">
@@ -7942,7 +8023,7 @@ function renderQuickTimer() {
           <span class="rail-cap">Reset</span>
         </div>
       </div>
-      <p class="qt-foot-hint">Runs independently of your class timer · closing keeps it ticking in the top bar</p>
+      <p class="qt-foot-hint">${footHint}</p>
     </div>`;
 
   updateQuickTimerDynamic();
@@ -9170,29 +9251,38 @@ function init() {
     }
   });
   $('#btn-quick-timer')?.addEventListener('click', () => {
-    if (qt.open) closeQuickTimer();
+    if (qt.open) minimizeQuickTimer();
     else openQuickTimer();
   });
-  $('#btn-close-qt')?.addEventListener('click', closeQuickTimer);
+  $('#btn-qt-minimize')?.addEventListener('click', minimizeQuickTimer);
+  $('#btn-close-qt')?.addEventListener('click', stopAndCloseQuickTimer);
   $('#btn-qt-expand')?.addEventListener('click', qtToggleExpand);
   $('#btn-qt-edit')?.addEventListener('click', () => {
     qt.editing = !qt.editing;
     renderQuickTimer();
-  });
-  $('#qt-title-in')?.addEventListener('input', (e) => {
-    qtSetLabel(e.target.value);
-  });
-  $('#qt-title-in')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      e.target.blur();
-      if (!qt.running) qtTogglePause();
+    if (qt.editing) {
+      setTimeout(() => {
+        const el = $('#qt-label-in');
+        if (el) { el.focus(); el.select(); }
+      }, 30);
     }
   });
   $('#quick-timer-overlay')?.addEventListener('click', (e) => {
-    if (e.target === $('#quick-timer-overlay')) closeQuickTimer();
+    if (e.target === $('#quick-timer-overlay')) {
+      if (qtIsPristine()) stopAndCloseQuickTimer();
+      else minimizeQuickTimer();
+    }
   });
   $('#qt-body')?.addEventListener('click', (e) => {
+    const customBtn = e.target.closest('[data-qt-custom]');
+    if (customBtn) {
+      const labelIn = $('#qt-label-in');
+      if (labelIn) {
+        labelIn.value = '';
+        labelIn.focus();
+      }
+      return;
+    }
     const labelBtn = e.target.closest('[data-qt-label]');
     if (labelBtn) {
       qtSetLabel(labelBtn.dataset.qtLabel);
@@ -9226,7 +9316,9 @@ function init() {
     }
   });
   $('#qt-body')?.addEventListener('input', (e) => {
-    if (e.target.id === 'qt-min-in') {
+    if (e.target.id === 'qt-label-in') {
+      qtSetLabel(e.target.value, { syncInput: false });
+    } else if (e.target.id === 'qt-min-in') {
       const v = Math.round(Number(e.target.value));
       if (v >= 1 && v <= 180) {
         dismissActiveAlert('qt');
@@ -9249,7 +9341,12 @@ function init() {
     }
   });
   $('#qt-body')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target.id === 'qt-min-in') {
+    if (e.key === 'Enter' && e.target.id === 'qt-label-in') {
+      e.preventDefault();
+      qtRememberLabel(e.target.value);
+      e.target.blur();
+      if (!qt.running) qtTogglePause();
+    } else if (e.key === 'Enter' && e.target.id === 'qt-min-in') {
       e.preventDefault();
       qtSetDuration(Number(e.target.value) || 5, { autoStart: true });
     }
@@ -9557,11 +9654,13 @@ function init() {
       const inInput = !!e.target.closest('input, select, textarea');
       if (e.key === 'Escape') {
         if (qt.expanded) qtToggleExpand();
-        else closeQuickTimer();
+        else if (qtIsPristine()) stopAndCloseQuickTimer();
+        else minimizeQuickTimer();
       } else if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === 'q' || e.key === 'Q') {
           e.preventDefault();
-          closeQuickTimer();
+          if (qtIsPristine()) stopAndCloseQuickTimer();
+          else minimizeQuickTimer();
         } else if ((e.key === ' ' && !e.target.closest('button')) || e.key === 'p' || e.key === 'P' || e.key === 'Pause') {
           e.preventDefault();
           qtTogglePause();
@@ -9643,8 +9742,10 @@ function init() {
       togglePlannerDrawer();
     } else if (k === 'q' || k === 'Q') {
       e.preventDefault();
-      if (qt.open) closeQuickTimer();
-      else openQuickTimer();
+      if (qt.open) {
+        if (qtIsPristine()) stopAndCloseQuickTimer();
+        else minimizeQuickTimer();
+      } else openQuickTimer();
     } else if (k === 'f' || k === 'F') {
       e.preventDefault();
       if (previewMode.active) {
