@@ -1,9 +1,10 @@
 const CACHE_NAME = 'class-timer-__BUILD__';
+const FONT_CACHE = 'class-timer-fonts-v1';
 const PRECACHE = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
+  './styles.css?v=__BUILD__',
+  './app.js?v=__BUILD__',
   './manifest.webmanifest',
   './icon.svg',
 ];
@@ -21,7 +22,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((k) => k.startsWith('class-timer-') && k !== CACHE_NAME).map((k) => caches.delete(k))
+        keys
+          .filter((k) => k.startsWith('class-timer-') && k !== CACHE_NAME && k !== FONT_CACHE)
+          .map((k) => caches.delete(k))
       ))
       .then(() => self.clients.claim())
   );
@@ -31,7 +34,23 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  // Never intercept GitHub API or cross-origin requests
+
+  // Cache Google Fonts stylesheets and font files in a persistent cache so deploys never wipe offline fonts
+  if (url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com') {
+    event.respondWith(
+      caches.open(FONT_CACHE).then((cache) =>
+        cache.match(req).then((hit) => hit || fetch(req).then((res) => {
+          if (res && (res.status === 200 || res.type === 'opaque')) {
+            cache.put(req, res.clone()).catch(() => {});
+          }
+          return res;
+        }).catch(() => hit || new Response('', { status: 504, statusText: 'Offline' })))
+      )
+    );
+    return;
+  }
+
+  // Never intercept GitHub API or other cross-origin requests
   if (url.origin !== self.location.origin) return;
 
   // Network-first for app assets so live updates apply immediately, falling back
@@ -45,6 +64,10 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => hit || caches.match('./index.html')))
+      .catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => {
+        if (hit) return hit;
+        if (req.mode === 'navigate') return caches.match('./index.html');
+        return new Response('', { status: 504, statusText: 'Offline' });
+      }))
   );
 });

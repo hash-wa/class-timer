@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Classroom, presentation, and senior conference timer built for tablets and projectors.">
-  <meta name="theme-color" content="#0b1020">
+  <meta name="theme-color" content="#070a12">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -12,6 +12,9 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="icon.svg">
   <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Audiowide&family=Chakra+Petch:wght@600;700&family=Michroma&family=Orbitron:wght@600;700;800&family=Oxanium:wght@600;700;800&family=Space+Grotesk:wght@400;500;600;700&family=Tektur:wght@600;700;800&display=swap">
   <link rel="stylesheet" href="styles.css?v=__BUILD__">
 </head>
 <body>
@@ -29,7 +32,7 @@
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
         <span id="sync-top-label">Sync</span>
       </button>
-      <button id="btn-quick-timer" class="icon-btn" title="Quick ad-hoc timer (Q)" aria-label="Quick Timer">
+      <button id="btn-quick-timer" class="icon-btn" title="Quick Timer (Q) — standalone break or exercise countdown" aria-label="Quick Timer">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2h14M5 22h14M7 2v4.5a5 5 0 0 0 2.5 4.33L12 12l2.5-1.17A5 5 0 0 0 17 6.5V2M7 22v-4.5a5 5 0 0 1 2.5-4.33L12 12l2.5 1.17a5 5 0 0 1 2.5 4.33V22"/></svg>
       </button>
       <button id="btn-popout" class="icon-btn" title="Open clean audience/projector display window" aria-label="Pop-out display">
@@ -74,7 +77,7 @@
             <button type="button" class="setup-tab" data-stab="sync" role="tab" aria-selected="false">Sync &amp; Data</button>
           </div>
         </div>
-        <button id="btn-close-settings" class="icon-btn" title="Close" aria-label="Close Setup">
+        <button id="btn-close-settings" class="icon-btn" title="Close (Esc)" aria-label="Close Setup">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -96,9 +99,9 @@
             <div class="sec-head">
               <div>
                 <h3>Senior Conferences</h3>
-                <p class="muted">Standalone presentation sessions (20m talk + 5m Q&amp;A) with advisor intro notes and hands-free auto-start.</p>
+                <p class="muted">Standalone presentation sessions (default 20m talk + 5m Q&amp;A) with advisor intro notes and hands-free auto-start. Edit speakers and timing on the stage with <strong>Plan</strong>.</p>
               </div>
-              <button id="btn-add-conference" class="btn xs">+ New conference</button>
+              <button id="btn-add-conference" class="btn xs accent-outline">+ New conference</button>
             </div>
             <div id="conferences-list"></div>
           </section>
@@ -106,6 +109,19 @@
 
         <!-- Tab 2: Display (Bar Styles + Visuals + Screen & Alerts Switches) -->
         <div class="setup-pane hidden" data-spane="display">
+          <section>
+            <div class="display-group">
+              <div class="display-group-head">
+                <div>
+                  <h3 style="margin-bottom:0.15rem">Timer Font</h3>
+                  <p class="muted" style="margin:0">Applies to the countdown, live clock, Quick Timer, and Pop-Out Display.</p>
+                </div>
+                <button type="button" id="btn-font-system" class="btn xs ghost" data-timer-font="system">Classic Sans</button>
+              </div>
+              <div id="timer-font-picker" class="font-picker" role="radiogroup" aria-label="Timer font"></div>
+            </div>
+          </section>
+
           <section>
             <div class="display-group">
               <div class="display-group-head">
@@ -171,6 +187,13 @@
             <div class="toggle-list">
               <label class="toggle-row">
                 <span class="toggle-copy">
+                  <span class="toggle-title">Rolling countdown digits</span>
+                  <span class="toggle-sub">Smoothly roll changing digits vertically like a digital cockpit counter</span>
+                </span>
+                <span class="switch"><input type="checkbox" id="opt-roll-digits"><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
                   <span class="toggle-title">Adaptive phase aura</span>
                   <span class="toggle-sub">Subtle ambient glow behind the stage shifts with Q&amp;A, warning, and overdue</span>
                 </span>
@@ -227,7 +250,7 @@
             <div class="sec-head">
               <div>
                 <h3>Saved Templates</h3>
-                <p class="muted">Reusable activity sets you can load into any class from Quick Plan → Quick Fill.</p>
+                <p class="muted">Reusable templates you can load into any class from <strong>Plan</strong> → Quick Fill.</p>
               </div>
               <button id="btn-add-set" class="btn xs accent-outline">+ New template</button>
             </div>
@@ -260,10 +283,10 @@
   </div>
 
   <div id="history-overlay" class="overlay hidden">
-    <div class="panel" role="dialog" aria-modal="true" aria-label="History">
+    <div class="panel" role="dialog" aria-modal="true" aria-label="Run History">
       <div class="panel-head">
         <h2>Run History</h2>
-        <button id="btn-close-history" class="icon-btn" title="Close" aria-label="Close Run History">
+        <button id="btn-close-history" class="icon-btn" title="Close (Esc)" aria-label="Close Run History">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -307,17 +330,25 @@
               <div class="shortcut-row"><span>Add / subtract 5 min</span><span class="shortcut-keys"><kbd>Shift</kbd><kbd>=</kbd><span class="unit">/</span><kbd>−</kbd></span></div>
               <div class="shortcut-row"><span>Jump to any segment</span><span class="shortcut-keys"><span class="unit">Tap progress bar</span></span></div>
             </div>
+
+            <div class="shortcuts-group">
+              <h3>Plan &amp; Templates</h3>
+              <div class="shortcut-row"><span>Insert activity below</span><span class="shortcut-keys"><kbd>Enter</kbd></span></div>
+              <div class="shortcut-row"><span>Reorder focused row</span><span class="shortcut-keys"><kbd>Alt</kbd><kbd>↑</kbd><kbd>↓</kbd></span></div>
+              <div class="shortcut-row"><span>Step duration ±5m</span><span class="shortcut-keys"><kbd>Shift</kbd><span class="unit">+ click</span></span></div>
+              <div class="shortcut-row"><span>Undo edit</span><span class="shortcut-keys"><kbd>Ctrl</kbd><kbd>Z</kbd></span></div>
+            </div>
           </div>
 
           <div class="shortcuts-group">
-            <h3>Courses &amp; Views</h3>
-            <div class="shortcut-row"><span>Switch course</span><span class="shortcut-keys"><kbd>1</kbd><span class="unit">–</span><kbd>9</kbd></span></div>
+            <h3>Classes &amp; Views</h3>
+            <div class="shortcut-row"><span>Switch class / conference</span><span class="shortcut-keys"><kbd>1</kbd><span class="unit">–</span><kbd>9</kbd></span></div>
             <div class="shortcut-row"><span>Edit Plan</span><span class="shortcut-keys"><kbd>E</kbd></span></div>
             <div class="shortcut-row"><span>Quick Timer</span><span class="shortcut-keys"><kbd>Q</kbd></span></div>
-            <div class="shortcut-row"><span>Fullscreen</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
+            <div class="shortcut-row"><span>Fullscreen / Preview Plan</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
             <div class="shortcut-row"><span>Mute / Unmute chimes</span><span class="shortcut-keys"><kbd>M</kbd></span></div>
             <div class="shortcut-row"><span>Light / Dark theme</span><span class="shortcut-keys"><kbd>D</kbd></span></div>
-            <div class="shortcut-row"><span>Shortcuts / Dismiss alert</span><span class="shortcut-keys"><kbd>?</kbd><kbd>Esc</kbd></span></div>
+            <div class="shortcut-row"><span>Shortcuts / Close / Dismiss</span><span class="shortcut-keys"><kbd>?</kbd><kbd>Esc</kbd></span></div>
           </div>
         </div>
       </div>

@@ -487,15 +487,16 @@ function migrateConfig(raw) {
   return cfg;
 }
 
-let config = migrateConfig(loadJSON(CONFIG_KEY));
-let prefs = Object.assign(
-  {
+function defaultPrefs() {
+  return {
     sound: true,
     warnChime: true,
     soundType: 'chime',
     soundVolume: 0.75,
     soundRepeat: '1',
     visualFlash: true,
+    timerFont: 'orbitron',
+    rollDigits: true,
     barStyle: 'auto',
     barStyleSeed: 0,
     barSpeed: 'calm',
@@ -505,9 +506,25 @@ let prefs = Object.assign(
     theme: 'dark',
     keepAwake: true,
     dimFs: false,
-  },
-  loadJSON(PREFS_KEY),
-);
+  };
+}
+
+const SYNCABLE_PREF_KEYS = [
+  'sound', 'warnChime', 'soundType', 'soundVolume', 'soundRepeat', 'visualFlash',
+  'timerFont', 'rollDigits', 'barStyle', 'barSpeed', 'barPalette',
+  'phaseAura', 'colorArc', 'theme', 'keepAwake', 'dimFs',
+];
+
+function syncablePrefsPayload() {
+  const out = {};
+  SYNCABLE_PREF_KEYS.forEach((k) => {
+    if (prefs[k] !== undefined) out[k] = prefs[k];
+  });
+  return out;
+}
+
+let config = migrateConfig(loadJSON(CONFIG_KEY));
+let prefs = Object.assign(defaultPrefs(), loadJSON(PREFS_KEY));
 
 let runtime = loadJSON(RUNTIME_KEY);
 if (!runtime || runtime.date !== todayKey()) {
@@ -523,6 +540,8 @@ let plannerOpen = false;
 let plannerDateKey = 'default'; // 'default' | 'YYYY-MM-DD'
 let plannerSubpanel = null; // null | 'quickfill' | 'copy' | 'save-tpl' | 'dates' | 'groups' | 'paste' | 'options'
 let pendingFocusActId = null;
+let pendingFocusPlannerSel = null;
+let pendingFocusSetupSel = null;
 const plannerUndoStack = [];
 let plannerQuickFillTab = 'recent'; // 'recent' | 'frequent' | 'templates'
 let plannerCopyScope = 'day'; // 'day' | 'schedule' | 'rules' (for Presentation mode Copy to)
@@ -669,7 +688,14 @@ let voiceError = '';
 
 const saveConfig = () => saveJSON(CONFIG_KEY, config);
 const saveRuntime = () => { if (!previewMode.active) saveJSON(RUNTIME_KEY, runtime); };
-const savePrefs = () => saveJSON(PREFS_KEY, prefs);
+const savePrefs = ({ sync: pushSync = false } = {}) => {
+  saveJSON(PREFS_KEY, prefs);
+  if (pushSync && !IS_DISPLAY) {
+    config.updatedAt = Date.now();
+    saveConfig();
+    scheduleSyncPush();
+  }
+};
 const saveHistory = () => saveJSON(HISTORY_KEY, historyLog);
 const saveSync = () => saveJSON(SYNC_KEY, sync);
 
@@ -710,6 +736,9 @@ const ICO = {
   shuffle: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>',
   note: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
   alert: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+  clock: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+  mic: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8"/></svg>',
+  skipFwd: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>',
 };
 
 /* ================= DOM & Escaping Helpers ================= */
@@ -1362,10 +1391,10 @@ function computeHistorySuggestions(cls) {
     .sort((a, b) => (b.actualStart || 0) - (a.actualStart || 0));
 
   // Prioritize same class, then other classes
-  const prioritized = [
+  const prioritized = cls ? [
     ...regularRuns.filter((h) => h.classId === cls.id || h.className === cls.name),
     ...regularRuns.filter((h) => h.classId !== cls.id && h.className !== cls.name),
-  ];
+  ] : regularRuns;
 
   const recentPlans = [];
   const seenSig = new Set();
@@ -1379,7 +1408,7 @@ function computeHistorySuggestions(cls) {
     if (seenSig.has(sig)) continue;
     seenSig.add(sig);
     recentPlans.push({
-      label: acts.map((a) => `${a.name} ${a.fill ? '★' : a.min + 'm'}`).join(' · '),
+      label: acts.map((a) => `${a.name} ${a.fill ? 'Rest' : a.min + 'm'}`).join(' · '),
       fromClass: h.className,
       activities: acts,
     });
@@ -1452,18 +1481,79 @@ function durationSmallSecHTML(ms) {
   return `${main}<span class="small-sec">${pad(s)}</span>`;
 }
 
+function buildDigitSlotsHTML(str) {
+  return [...String(str)].map((ch) => (
+    ch === ':'
+      ? '<span class="d-colon">:</span>'
+      : `<span class="d-slot" data-ch="${esc(ch)}"><span class="d-cur">${esc(ch)}</span></span>`
+  )).join('');
+}
+
+function updateDigitGroup(container, str, animate) {
+  const chars = [...String(str)];
+  const existing = [...container.children];
+  const sameShape = existing.length === chars.length
+    && chars.every((ch, i) => (ch === ':' ? existing[i].classList.contains('d-colon') : existing[i].classList.contains('d-slot')));
+  if (!sameShape) {
+    container.innerHTML = buildDigitSlotsHTML(str);
+    return;
+  }
+  chars.forEach((ch, i) => {
+    if (ch === ':') return;
+    const slot = existing[i];
+    const prev = slot.dataset.ch;
+    if (prev === ch) return;
+    slot.dataset.ch = ch;
+    if (animate && prev != null) {
+      slot.innerHTML = `<span class="d-out" aria-hidden="true">${esc(prev)}</span><span class="d-in">${esc(ch)}</span>`;
+      const inEl = slot.querySelector('.d-in');
+      if (inEl) {
+        inEl.addEventListener('animationend', () => {
+          if (slot.dataset.ch === ch && slot.contains(inEl)) {
+            slot.innerHTML = `<span class="d-cur">${esc(ch)}</span>`;
+          }
+        }, { once: true });
+      }
+    } else {
+      slot.innerHTML = `<span class="d-cur">${esc(ch)}</span>`;
+    }
+  });
+}
+
 function renderBigDur(el, ms, prefix) {
   const t = Math.max(0, Math.round(ms / 1000));
   const hasHours = t >= 3600;
   el.classList.toggle('has-hours', hasHours);
   const isBig = el.classList.contains('big') || el.classList.contains('qt-big');
   if (isBig) {
+    el.dataset.lastBigMs = String(Math.max(0, Math.round(ms)));
+    el.dataset.lastBigPrefix = prefix || '';
     const h = Math.floor(t / 3600);
     const m = Math.floor((t % 3600) / 60);
     const s = t % 60;
     const main = h ? `${h}:${pad(m)}` : `${m}`;
-    const preHTML = prefix ? `<span class="big-prefix">${esc(prefix)}</span>` : '';
-    el.innerHTML = `${preHTML}<span class="big-main">${main}</span><span class="small-sec">${pad(s)}</span>`;
+    const secStr = pad(s);
+    const preStr = prefix || '';
+    const sig = `${preStr}|${main}|${secStr}`;
+    if (el.dataset.lastBigSig === sig && el.querySelector('.big-main')) return;
+    const hadPrev = Boolean(el.dataset.lastBigSig && el.querySelector('.big-main'));
+    el.dataset.lastBigSig = sig;
+
+    const animate = hadPrev
+      && prefs.rollDigits !== false
+      && !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+    let preEl = el.querySelector(':scope > .big-prefix');
+    let mainEl = el.querySelector(':scope > .big-main');
+    let secEl = el.querySelector(':scope > .small-sec');
+    if (!mainEl || !secEl || Boolean(preEl) !== Boolean(preStr)) {
+      const preHTML = preStr ? `<span class="big-prefix">${esc(preStr)}</span>` : '';
+      el.innerHTML = `${preHTML}<span class="big-main">${buildDigitSlotsHTML(main)}</span><span class="small-sec">${buildDigitSlotsHTML(secStr)}</span>`;
+      return;
+    }
+    if (preEl && preEl.textContent !== preStr) preEl.textContent = preStr;
+    updateDigitGroup(mainEl, main, animate);
+    updateDigitGroup(secEl, secStr, animate);
     return;
   }
   const preHTML = prefix ? esc(prefix) : '';
@@ -1848,10 +1938,10 @@ function capChime(opts = {}) {
 
 // Silent-room visual flash across the card border (and mirrored to Pop-Out Display)
 let flashTimer = null;
-function triggerVisualFlash(kind = 'warn', broadcast = true) {
+function triggerVisualFlash(kind = 'warn', broadcast = true, targetEl = null) {
   if (!prefs.visualFlash) return;
   const cls = kind === 'warn' ? 'flash-warn' : 'flash-over';
-  const card = $('#stage .card');
+  const card = targetEl || $('#stage .card');
   if (card) {
     card.classList.remove('flash-warn', 'flash-over');
     void card.offsetWidth; // restart keyframe animation cleanly
@@ -1987,26 +2077,62 @@ function startVoiceListening(cueString) {
 /* ================= Pop-Out Display Broadcast ================= */
 
 let lastBroadcastAt = 0;
+let displayLastPrefs = { theme: null, timerFont: null, barStyle: null, barSpeed: null, barPalette: null, dimFs: null, keepAwake: null };
+let displayLastStructKey = '';
+let displayLastSegSig = '';
 
 function openDisplayWindow() {
   const url = `${location.origin}${location.pathname}?display=1`;
   window.open(url, 'classTimerDisplay', 'width=1280,height=720');
 }
 
+function buildDisplayPrefsEnvelope() {
+  return {
+    theme: prefs.theme,
+    timerFont: resolvedTimerFont().id,
+    rollDigits: prefs.rollDigits !== false,
+    barStyle: resolvedBarStyle(),
+    barSpeed: prefs.barSpeed || 'calm',
+    barPalette: resolvedBarPalette().id,
+    phaseAura: prefs.phaseAura !== false,
+    colorArc: prefs.colorArc !== false,
+    dimFs: Boolean(prefs.dimFs),
+    visualFlash: prefs.visualFlash !== false,
+    keepAwake: Boolean(prefs.keepAwake),
+  };
+}
+
 function broadcastDisplayState(force = false) {
-  if (IS_DISPLAY || !displayChannel || previewMode.active) return;
+  if (IS_DISPLAY || !displayChannel) return;
   const now = Date.now();
   if (!force && now - lastBroadcastAt < 220) return;
   lastBroadcastAt = now;
 
+  // Keep projector wall clock ticking cleanly while teacher is in private Dry-Run Preview
+  if (previewMode.active) {
+    displayChannel.postMessage({
+      type: 'clock',
+      nowClockHTML: fmtClockSmallSecHTML(new Date(now)),
+      nowDate: fmtSubtleDate(new Date(now)),
+    });
+    return;
+  }
+
   const session = currentSession();
+  const env = buildDisplayPrefsEnvelope();
   if (!session) {
-    displayChannel.postMessage({ type: 'state', theme: prefs.theme, payload: null });
+    displayChannel.postMessage({ type: 'state', ...env, payload: null });
     return;
   }
   const rt = rtFor(session.id);
   const slots = sessionSlots(session);
   const slot = rt.index >= 0 ? slots[rt.index] : null;
+  const bigEl = $('#act-remaining') || $('#pre-remaining');
+  const rawBigMs = bigEl && bigEl.dataset.lastBigMs != null ? Number(bigEl.dataset.lastBigMs) : null;
+  const cleanCardState = ($('#stage .card')?.className || 'card')
+    .replace(/\b(?:has-planner|flash-warn|flash-over|is-dry-run)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   const payload = {
     sessionName: session.data.name,
     sessionKind: session.kind,
@@ -2014,46 +2140,117 @@ function broadcastDisplayState(force = false) {
     nowClockHTML: fmtClockSmallSecHTML(new Date(now)),
     nowDate: fmtSubtleDate(new Date(now)),
     windowText: $('#class-window')?.textContent || '',
+    dateBadgeHTML: $('#stage .class-title .date-plan-badge')?.outerHTML || '',
     driftText: $('#drift')?.textContent || '',
     driftClass: $('#drift')?.className || 'class-drift',
-    cardState: ($('#stage .card')?.className || 'card').replace(/\bhas-planner\b/g, '').trim(),
+    cardState: cleanCardState,
     rtIndex: rt.index,
     rtPhase: rt.phase,
     rtDone: rt.done,
-    graceSec: rt.graceEndAt ? Math.max(0, Math.ceil((rt.graceEndAt - now) / 1000)) : null,
+    graceSec: rt.graceEndAt ? Math.max(1, Math.ceil((rt.graceEndAt - now) / 1000)) : null,
     slotName: slot ? slot.name : '',
     slotTitle: slot ? (slot.title || '') : '',
     slotMeta: slot && slot.kind === 'presentation' ? `${slot.talkMin} min talk max · ${slot.qaMin} min Q&A max` : '',
     miniLabelHTML: $('#stage .mini-label')?.innerHTML || '',
     nowPillHTML: $('#stage .now-pill')?.innerHTML || '',
     doneHeroHTML: $('#stage .done-hero')?.innerHTML || '',
-    bigHTML: ($('#act-remaining') || $('#pre-remaining'))?.innerHTML || '',
-    bigClass: ($('#act-remaining') || $('#pre-remaining'))?.className || 'big',
+    bigMs: Number.isFinite(rawBigMs) ? rawBigMs : null,
+    bigPrefix: bigEl?.dataset.lastBigPrefix || '',
+    bigHTML: bigEl?.innerHTML || '',
+    bigClass: bigEl?.className || 'big',
     segBarHTML: isPreviewingPlannerDate(session) ? null : ($('#stage .segbar-wrap')?.outerHTML || ''),
   };
   displayChannel.postMessage({
     type: 'state',
-    theme: prefs.theme,
-    barStyle: resolvedBarStyle(),
-    barSpeed: prefs.barSpeed || 'calm',
-    barPalette: resolvedBarPalette().id,
-    phaseAura: prefs.phaseAura !== false,
-    colorArc: prefs.colorArc !== false,
+    ...env,
     payload,
   });
 }
 
+function segBarStructSignature(wrapEl) {
+  if (!wrapEl) return '';
+  const segs = [...wrapEl.querySelectorAll('.seg[data-i], .seg-compound[data-ci], #seg-buffer')]
+    .map((el) => `${el.id || ''}:${el.dataset.i || el.dataset.ci || ''}:${el.style.flex || ''}:${el.querySelector('.seg-name')?.textContent || ''}:${el.querySelector('.seg-compound-head')?.textContent || ''}`)
+    .join('|');
+  const times = [...wrapEl.querySelectorAll('.seg-time')].map((el) => el.textContent).join(',');
+  return `${segs}##${times}`;
+}
+
+function patchDisplaySegBar(hostWrap, nextWrap) {
+  // Patch segments, fills, canvases, and durations in place to keep WebGL/2D shader canvases & callouts flicker-free
+  const hostSegs = hostWrap.querySelectorAll('.seg[data-i], .seg-compound[data-ci], .seg-sub, #seg-buffer');
+  const nextSegs = nextWrap.querySelectorAll('.seg[data-i], .seg-compound[data-ci], .seg-sub, #seg-buffer');
+  if (hostSegs.length !== nextSegs.length) return false;
+
+  hostSegs.forEach((hEl, idx) => {
+    const nEl = nextSegs[idx];
+    const preserveCompact = hEl.classList.contains('is-compact');
+    const preserveHoisted = hEl.classList.contains('is-hoisted');
+    const preserveNarrow = hEl.classList.contains('is-narrow');
+    const nextCls = nEl.className.replace(/\b(?:is-compact|is-hoisted|is-narrow)\b/g, '').trim();
+    const targetCls = [nextCls, preserveCompact ? 'is-compact' : '', preserveHoisted ? 'is-hoisted' : '', preserveNarrow ? 'is-narrow' : ''].filter(Boolean).join(' ');
+    if (hEl.className !== targetCls) hEl.className = targetCls;
+    if (nEl.style.display !== hEl.style.display) hEl.style.display = nEl.style.display;
+    if (nEl.style.flex && nEl.style.flex !== hEl.style.flex) hEl.style.flex = nEl.style.flex;
+    const hFill = hEl.querySelector(':scope > .seg-fill');
+    const nFill = nEl.querySelector(':scope > .seg-fill');
+    if (hFill && nFill && hFill.style.width !== nFill.style.width) hFill.style.width = nFill.style.width;
+    const hCanvas = hEl.querySelector(':scope > .seg-canvas');
+    const nCanvas = nEl.querySelector(':scope > .seg-canvas');
+    if (hCanvas && nCanvas) {
+      if (hCanvas.dataset.fillPct !== nCanvas.dataset.fillPct) hCanvas.dataset.fillPct = nCanvas.dataset.fillPct || '0';
+      if (hCanvas.dataset.state !== nCanvas.dataset.state) hCanvas.dataset.state = nCanvas.dataset.state || 'normal';
+      if (hCanvas.dataset.paused !== nCanvas.dataset.paused) hCanvas.dataset.paused = nCanvas.dataset.paused || '0';
+    }
+    const hDur = hEl.querySelector(':scope > .seg-label > .seg-dur');
+    const nDur = nEl.querySelector(':scope > .seg-label > .seg-dur');
+    if (hDur && nDur && hDur.innerHTML !== nDur.innerHTML) hDur.innerHTML = nDur.innerHTML;
+  });
+
+  // Sync any hoisted callout pill active state
+  const hostPills = hostWrap.querySelectorAll('.seg-callout-pill');
+  hostPills.forEach((pill) => {
+    const segIdx = pill.dataset.segIdx;
+    const seg = segIdx != null ? hostWrap.querySelector(`.seg[data-i="${segIdx}"]`) : null;
+    if (seg) pill.classList.toggle('is-current', seg.classList.contains('current'));
+  });
+  return true;
+}
+
 function renderDisplayMirror(msg) {
-  if (msg.theme) {
+  if (msg.type === 'clock') {
+    const nowInline = $('#stage .now-inline');
+    const nowDate = $('#stage .now-date');
+    if (nowInline && msg.nowClockHTML) nowInline.innerHTML = msg.nowClockHTML;
+    if (nowDate && msg.nowDate) nowDate.textContent = msg.nowDate;
+    return;
+  }
+
+  if (msg.theme && msg.theme !== displayLastPrefs.theme) {
+    displayLastPrefs.theme = msg.theme;
     prefs.theme = msg.theme;
     applyTheme();
   }
-  if (msg.barStyle) {
+  if (msg.timerFont && msg.timerFont !== displayLastPrefs.timerFont) {
+    displayLastPrefs.timerFont = msg.timerFont;
+    prefs.timerFont = msg.timerFont;
+    applyTimerFontVars(resolvedTimerFont());
+  }
+  if (typeof msg.rollDigits === 'boolean') {
+    prefs.rollDigits = msg.rollDigits;
+  }
+  if (msg.barStyle && msg.barStyle !== displayLastPrefs.barStyle) {
+    displayLastPrefs.barStyle = msg.barStyle;
     document.body.dataset.barStyle = msg.barStyle;
     document.body.classList.toggle('bar-is-shader', SHADER_BAR_STYLES.has(msg.barStyle));
   }
-  if (msg.barSpeed) prefs.barSpeed = msg.barSpeed;
-  if (msg.barPalette) {
+  if (msg.barSpeed && msg.barSpeed !== displayLastPrefs.barSpeed) {
+    displayLastPrefs.barSpeed = msg.barSpeed;
+    prefs.barSpeed = msg.barSpeed;
+    document.body.dataset.barSpeed = msg.barSpeed;
+  }
+  if (msg.barPalette && msg.barPalette !== displayLastPrefs.barPalette) {
+    displayLastPrefs.barPalette = msg.barPalette;
     prefs.barPalette = msg.barPalette;
     applyBarPaletteVars(resolvedBarPalette());
   }
@@ -2063,13 +2260,119 @@ function renderDisplayMirror(msg) {
   if (typeof msg.colorArc === 'boolean') {
     document.body.classList.toggle('no-color-arc', !msg.colorArc);
   }
+  if (typeof msg.dimFs === 'boolean' && msg.dimFs !== displayLastPrefs.dimFs) {
+    displayLastPrefs.dimFs = msg.dimFs;
+    prefs.dimFs = msg.dimFs;
+    document.body.classList.toggle('dim-fs', prefs.dimFs);
+  }
+  if (typeof msg.visualFlash === 'boolean') {
+    prefs.visualFlash = msg.visualFlash;
+  }
+  if (typeof msg.keepAwake === 'boolean' && msg.keepAwake !== displayLastPrefs.keepAwake) {
+    displayLastPrefs.keepAwake = msg.keepAwake;
+    prefs.keepAwake = msg.keepAwake;
+    if (prefs.keepAwake) ensureWakeLock();
+    else releaseWakeLock();
+  }
+
   const stage = $('#stage');
   const p = msg.payload;
   if (!p) {
-    stage.innerHTML = `<section class="card onboarding"><h2>Class Timer Display</h2><p>Waiting for the main window…</p></section>`;
+    if (displayLastStructKey !== 'empty') {
+      displayLastStructKey = 'empty';
+      displayLastSegSig = '';
+      stage.innerHTML = `<section class="card onboarding"><h2>Class Timer Display</h2><p>Waiting for the main window…</p></section>`;
+    }
     return;
   }
 
+  const viewMode = p.rtDone ? 'done' : (p.rtPhase === 'ready' ? 'ready' : (p.rtIndex === -1 ? 'pre' : 'activity'));
+  const structKey = `${viewMode}|${p.sessionKind}|${p.sessionName}|${p.slotTitle || ''}|${p.graceSec != null ? 'grace' : 'meta'}`;
+  const existingCard = $('#stage .card');
+
+  // Fast in-place patch when view structure is unchanged (no shader flicker, live rolling digits!)
+  if (existingCard && structKey === displayLastStructKey) {
+    const keepWarn = existingCard.classList.contains('flash-warn');
+    const keepOver = existingCard.classList.contains('flash-over');
+    const nextCardCls = [p.cardState, keepWarn ? 'flash-warn' : '', keepOver ? 'flash-over' : ''].filter(Boolean).join(' ');
+    if (existingCard.className !== nextCardCls) existingCard.className = nextCardCls;
+
+    const winEl = existingCard.querySelector('.class-window');
+    if (winEl && winEl.textContent !== p.windowText) winEl.textContent = p.windowText;
+    const titleRow = existingCard.querySelector('.class-title');
+    if (titleRow) {
+      const curBadge = titleRow.querySelector('.date-plan-badge');
+      if ((curBadge?.outerHTML || '') !== (p.dateBadgeHTML || '')) {
+        if (curBadge) curBadge.remove();
+        if (p.dateBadgeHTML) titleRow.insertAdjacentHTML('beforeend', p.dateBadgeHTML);
+      }
+    }
+    const driftEl = existingCard.querySelector('.class-drift');
+    if (driftEl) {
+      if (driftEl.className !== p.driftClass) driftEl.className = p.driftClass;
+      if (driftEl.textContent !== p.driftText) driftEl.textContent = p.driftText;
+    }
+    const nowPillEl = existingCard.querySelector('.now-pill');
+    const nextNowHTML = p.nowPillHTML || `<span class="now-date">${esc(p.nowDate)}</span><span class="now-sep" aria-hidden="true"></span><span class="now-inline">${p.nowClockHTML}</span>`;
+    if (nowPillEl && nowPillEl.innerHTML !== nextNowHTML) nowPillEl.innerHTML = nextNowHTML;
+
+    if (viewMode === 'done') {
+      const heroEl = existingCard.querySelector('.done-hero');
+      const nextHero = p.doneHeroHTML || `<div class="done-mark">${ICO.check}</div><div class="done-text">${esc(p.sessionName)} Complete</div>`;
+      if (heroEl && heroEl.innerHTML !== nextHero) heroEl.innerHTML = nextHero;
+    } else if (viewMode === 'ready') {
+      const wName = existingCard.querySelector('.welcome-name');
+      if (wName && wName.textContent !== p.slotName) wName.textContent = p.slotName;
+      const wGrace = existingCard.querySelector('#disp-grace');
+      if (wGrace && p.graceSec != null && wGrace.textContent !== String(p.graceSec)) wGrace.textContent = String(p.graceSec);
+      const wSub = existingCard.querySelector('.welcome-sub');
+      const nextSub = p.slotMeta || 'Starting shortly…';
+      if (wSub && wSub.textContent !== nextSub) wSub.textContent = nextSub;
+    } else {
+      const miniEl = existingCard.querySelector('.mini-label');
+      if (miniEl && miniEl.innerHTML !== p.miniLabelHTML) miniEl.innerHTML = p.miniLabelHTML;
+      const bigEl = existingCard.querySelector('#disp-big');
+      if (bigEl) {
+        if (p.bigMs != null) {
+          bigEl.classList.toggle('over', /\bover\b/.test(p.bigClass));
+          bigEl.classList.toggle('warn', /\bwarn\b/.test(p.bigClass));
+          bigEl.classList.toggle('qa-tone', /\bqa-tone\b/.test(p.bigClass));
+          bigEl.classList.toggle('paused', /\bpaused\b/.test(p.bigClass));
+          renderBigDur(bigEl, p.bigMs, p.bigPrefix);
+        } else {
+          if (bigEl.className !== p.bigClass) bigEl.className = p.bigClass;
+          if (bigEl.innerHTML !== p.bigHTML) bigEl.innerHTML = p.bigHTML;
+        }
+      }
+    }
+
+    if (p.segBarHTML != null && viewMode !== 'ready') {
+      const hostWrap = existingCard.querySelector('.segbar-wrap');
+      const tpl = document.createElement('template');
+      tpl.innerHTML = p.segBarHTML.trim();
+      const nextWrap = tpl.content.firstElementChild;
+      const nextSig = segBarStructSignature(nextWrap);
+      if (hostWrap && nextWrap && nextSig === displayLastSegSig && patchDisplaySegBar(hostWrap, nextWrap)) {
+        ensureBarShaderLoop();
+        return;
+      }
+      if (hostWrap && nextWrap) {
+        hostWrap.replaceWith(nextWrap);
+        displayLastSegSig = nextSig;
+        lastSegLayoutSig = '';
+        requestAnimationFrame(() => {
+          positionSegTimes();
+          declutterSegTimes();
+          layoutSegLabels(true);
+        });
+      }
+    }
+    ensureBarShaderLoop();
+    return;
+  }
+
+  // Structural render (only on session/mode change)
+  displayLastStructKey = structKey;
   const existingSegBar = $('#stage .segbar-wrap')?.outerHTML || '';
   const mirrorSegBar = p.segBarHTML != null ? p.segBarHTML : existingSegBar;
 
@@ -2088,14 +2391,18 @@ function renderDisplayMirror(msg) {
         <div class="welcome-name">${esc(p.slotName)}</div>
         ${p.slotTitle ? `<div class="welcome-title">${esc(p.slotTitle)}</div>` : ''}
         ${p.graceSec != null
-          ? `<div class="big" style="margin-top:1vmin">${p.graceSec}</div>`
+          ? `<div id="disp-grace" class="big" style="margin-top:1vmin">${p.graceSec}</div>`
           : `<div class="welcome-sub">${esc(p.slotMeta || 'Starting shortly…')}</div>`}
       </div>`;
   } else if (p.rtIndex === -1) {
     bodyHTML = `
       <div class="pre">
         <div class="mini-label">${p.miniLabelHTML}</div>
-        <div class="${esc(p.bigClass)}">${p.bigHTML}</div>
+        <div class="counter-trio">
+          <div class="trio-left"></div>
+          <div class="trio-mid"><div id="disp-big" class="${esc(p.bigClass)}"></div></div>
+          <div class="trio-right"></div>
+        </div>
         ${mirrorSegBar}
       </div>`;
   } else {
@@ -2105,7 +2412,7 @@ function renderDisplayMirror(msg) {
         ${p.slotTitle ? `<div class="speaker-subline">${esc(p.slotTitle)}</div>` : ''}
         <div class="counter-trio">
           <div class="trio-left"></div>
-          <div class="trio-mid"><div class="${esc(p.bigClass)}">${p.bigHTML}</div></div>
+          <div class="trio-mid"><div id="disp-big" class="${esc(p.bigClass)}"></div></div>
           <div class="trio-right"></div>
         </div>
         ${mirrorSegBar}
@@ -2119,6 +2426,7 @@ function renderDisplayMirror(msg) {
           <div class="class-title">
             <h2 class="class-name">${esc(p.sessionName)}</h2>
             <span class="class-window">${esc(p.windowText)}</span>
+            ${p.dateBadgeHTML || ''}
           </div>
           <div class="${esc(p.driftClass)}">${esc(p.driftText)}</div>
         </div>
@@ -2129,6 +2437,13 @@ function renderDisplayMirror(msg) {
       </div>
       ${bodyHTML}
     </section>`;
+
+  const dispBig = $('#disp-big');
+  if (dispBig) {
+    if (p.bigMs != null) renderBigDur(dispBig, p.bigMs, p.bigPrefix);
+    else dispBig.innerHTML = p.bigHTML;
+  }
+  displayLastSegSig = segBarStructSignature($('#stage .segbar-wrap'));
   lastSegLayoutSig = '';
   requestAnimationFrame(() => {
     positionSegTimes();
@@ -2339,12 +2654,19 @@ function renderQuickPlannerHTML(session) {
   if (session.kind === 'conference') {
     const conf = session.data;
     const qaWarnLbl = conf.qaWarnSec === 0 ? 'Off' : (conf.qaWarnSec >= 60 ? `${Math.round(conf.qaWarnSec / 60)}m` : `${conf.qaWarnSec}s`);
+    const confTotalMin = conf.speakers.length * ((conf.talkMin || 0) + (conf.qaMin || 0));
+    let confBudgetText = `${conf.speakers.length} speaker${conf.speakers.length === 1 ? '' : 's'} · ${fmtDriftMin(confTotalMin)}`;
+    if (conf.start && /^\d{1,2}:\d{2}$/.test(conf.start)) {
+      const sMs = +startDateFromHHMM(conf.start);
+      confBudgetText = `${fmtHM(sMs)}–${fmtHM(sMs + confTotalMin * 60000)} · ${confBudgetText}`;
+    }
     return `
       <div class="planner" id="planner-drawer">
         <div class="planner-head">
           <div class="planner-head-left">
             ${ICO.gradCap}
             <strong>${esc(conf.name)}</strong>
+            <span class="planner-budget">${esc(confBudgetText)}</span>
           </div>
           <div class="planner-head-right">
             <button id="btn-close-planner" class="btn xs accent-outline">Done</button>
@@ -2410,13 +2732,11 @@ function renderQuickPlannerHTML(session) {
           ${conf.speakers.map((sp, i) => `
             <div class="group-edit-card plan-drag-item" data-sp="${sp.id}">
               <div class="group-edit-head">
-                <button type="button" class="plan-drag-handle" title="Drag to reorder speaker" aria-label="Drag to reorder speaker">${ICO.grip}</button>
+                <button type="button" class="plan-drag-handle" title="Drag to reorder speaker (or Alt+↑/↓)" aria-label="Drag to reorder speaker">${ICO.grip}</button>
                 <span class="plan-tone-dot" data-tone="${i % 4}"></span>
-                <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Speaker name">
-                <input class="in" data-pfield="sp-title" value="${esc(sp.title)}" placeholder="Talk / thesis title (optional)">
+                <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Speaker name" title="Alt+↑/↓ reorders">
+                <input class="in" data-pfield="sp-title" value="${esc(sp.title)}" placeholder="Talk / thesis title (optional)" title="Alt+↑/↓ reorders">
                 <div class="row-btn-group">
-                  <button class="icon-btn" data-paction="sp-up" ${i === 0 ? 'disabled' : ''} title="Move up">${ICO.arrowUp}</button>
-                  <button class="icon-btn" data-paction="sp-down" ${i === conf.speakers.length - 1 ? 'disabled' : ''} title="Move down">${ICO.arrowDown}</button>
                   <button class="icon-btn del" data-paction="del-sp" ${conf.speakers.length <= 1 ? 'disabled' : ''} title="Remove speaker">${ICO.x}</button>
                 </div>
               </div>
@@ -2566,7 +2886,7 @@ function renderQuickPlannerHTML(session) {
       quickFillHTML = `
         <div class="planner-subpanel">
           <div class="quick-syntax-row">
-            <input id="quick-syntax-input" class="in" type="text" placeholder='Quick type: "logi 5, kahoot 10, ICA *" (* fills remaining)'>
+            <input id="quick-syntax-input" class="in" type="text" placeholder='Quick type: "logi 5, kahoot 10, ICA" (last item fills remaining)'>
             <button class="btn xs accent-outline" data-paction="parse-syntax">Build ↵</button>
           </div>
           <div class="qf-tabs" role="tablist">
@@ -2832,10 +3152,10 @@ function renderQuickPlannerHTML(session) {
               return `
               <div class="group-edit-card plan-drag-item" data-grp="${g.id}">
                 <div class="group-edit-head">
-                  <button type="button" class="plan-drag-handle" title="Drag to reorder group" aria-label="Drag to reorder group">${ICO.grip}</button>
+                  <button type="button" class="plan-drag-handle" title="Drag to reorder group (or Alt+↑/↓)" aria-label="Drag to reorder group">${ICO.grip}</button>
                   <span class="plan-tone-dot" data-tone="${(idx + (p.announceMin > 0 ? 1 : 0)) % 4}"></span>
-                  <input class="in" data-pfield="grp-name" value="${esc(g.name)}" placeholder="Group ${idx + 1}">
-                  <input class="in" data-pfield="grp-title" value="${esc(g.title)}" placeholder="Project title (optional)">
+                  <input class="in" data-pfield="grp-name" value="${esc(g.name)}" placeholder="Group ${idx + 1}" title="Alt+↑/↓ reorders">
+                  <input class="in" data-pfield="grp-title" value="${esc(g.title)}" placeholder="Project title (optional)" title="Alt+↑/↓ reorders">
                   <button class="btn xs ghost planner-toggle-btn ${notesOpen ? 'is-open' : ''}" data-paction="toggle-grp-notes" title="Add or hide intro notes">
                     ${ICO.note}<span>${hasNotes ? 'Notes' : '+ Notes'}</span>
                   </button>
@@ -2845,8 +3165,6 @@ function renderQuickPlannerHTML(session) {
                       ${otherPresDates.map((dk) => `<option value="${dk}">${esc(fmtShortISODate(dk))} (${cls.datedPlans[dk].presentations.groups.length})</option>`).join('')}
                     </select>` : ''}
                   <div class="row-btn-group">
-                    <button class="icon-btn" data-paction="grp-up" ${idx === 0 ? 'disabled' : ''} title="Move group up">${ICO.arrowUp}</button>
-                    <button class="icon-btn" data-paction="grp-down" ${idx === p.groups.length - 1 ? 'disabled' : ''} title="Move group down">${ICO.arrowDown}</button>
                     <button class="icon-btn del" data-paction="del-grp" ${p.groups.length <= 1 ? 'disabled' : ''} title="Remove group">${ICO.x}</button>
                   </div>
                 </div>
@@ -2883,9 +3201,9 @@ function renderQuickPlannerHTML(session) {
             <div class="pres-ctrl">
               <span class="pres-ctrl-lbl">Ann</span>
               <div class="num-stepper">
-                <button class="icon-btn" data-paction="step-pres" data-target="ann" data-delta="-1" ${p.announceMin <= 0 ? 'disabled' : ''} title="Subtract 1 min">${ICO.minus}</button>
+                <button class="icon-btn" data-paction="step-pres" data-target="ann" data-delta="-1" ${p.announceMin <= 0 ? 'disabled' : ''} title="Subtract 1 min (Shift: −5m)">${ICO.minus}</button>
                 <input class="in" type="number" min="0" max="30" data-pfield="p-ann" value="${p.announceMin}" aria-label="Announcements minutes">
-                <button class="icon-btn" data-paction="step-pres" data-target="ann" data-delta="1" ${p.announceMin >= 30 ? 'disabled' : ''} title="Add 1 min">${ICO.plus}</button>
+                <button class="icon-btn" data-paction="step-pres" data-target="ann" data-delta="1" ${p.announceMin >= 30 ? 'disabled' : ''} title="Add 1 min (Shift: +5m)">${ICO.plus}</button>
               </div>
               <span class="unit">m</span>
             </div>
@@ -2904,18 +3222,18 @@ function renderQuickPlannerHTML(session) {
             <div class="pres-ctrl">
               <span class="pres-ctrl-lbl">Talk</span>
               <div class="num-stepper">
-                <button class="icon-btn" data-paction="step-pres" data-target="talk" data-delta="-1" ${p.talkMin <= 1 ? 'disabled' : ''} title="Subtract 1 min">${ICO.minus}</button>
+                <button class="icon-btn" data-paction="step-pres" data-target="talk" data-delta="-1" ${p.talkMin <= 1 ? 'disabled' : ''} title="Subtract 1 min (Shift: −5m)">${ICO.minus}</button>
                 <input class="in" type="number" min="1" max="60" data-pfield="p-talk" value="${p.talkMin}" aria-label="Talk max minutes">
-                <button class="icon-btn" data-paction="step-pres" data-target="talk" data-delta="1" ${p.talkMin >= 60 ? 'disabled' : ''} title="Add 1 min">${ICO.plus}</button>
+                <button class="icon-btn" data-paction="step-pres" data-target="talk" data-delta="1" ${p.talkMin >= 60 ? 'disabled' : ''} title="Add 1 min (Shift: +5m)">${ICO.plus}</button>
               </div>
               <span class="unit">m</span>
             </div>
             <div class="pres-ctrl">
               <span class="pres-ctrl-lbl">Q&amp;A</span>
               <div class="num-stepper">
-                <button class="icon-btn" data-paction="step-pres" data-target="qa" data-delta="-1" ${p.qaMin <= 0 ? 'disabled' : ''} title="Subtract 1 min">${ICO.minus}</button>
+                <button class="icon-btn" data-paction="step-pres" data-target="qa" data-delta="-1" ${p.qaMin <= 0 ? 'disabled' : ''} title="Subtract 1 min (Shift: −5m)">${ICO.minus}</button>
                 <input class="in" type="number" min="0" max="30" data-pfield="p-qa" value="${p.qaMin}" aria-label="Q&amp;A max minutes">
-                <button class="icon-btn" data-paction="step-pres" data-target="qa" data-delta="1" ${p.qaMin >= 30 ? 'disabled' : ''} title="Add 1 min">${ICO.plus}</button>
+                <button class="icon-btn" data-paction="step-pres" data-target="qa" data-delta="1" ${p.qaMin >= 30 ? 'disabled' : ''} title="Add 1 min (Shift: +5m)">${ICO.plus}</button>
               </div>
               <span class="unit">m</span>
             </div>
@@ -2983,8 +3301,8 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
         <div class="grace-title">Starting ${esc(slot.name)}’s ${slot.talkMin}:00 talk in</div>
         <div class="big" id="grace-countdown">${secs}</div>
         <div class="grace-actions">
-          <button id="btn-cancel-grace" class="btn danger">✕ Cancel</button>
-          <button id="btn-start-talk-now" class="btn primary">Start Now ▸</button>
+          <button id="btn-cancel-grace" class="btn danger">${ICO.x}<span>Cancel</span></button>
+          <button id="btn-start-talk-now" class="btn primary"><span>Start Now</span>${ICO.playSm}</button>
         </div>
       </div>`;
   }
@@ -3011,7 +3329,7 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
             </div>
           </div>
           <div style="display:flex;gap:0.5rem;align-items:center">
-            <button id="btn-edit-intro" class="btn xs ghost">${inlineIntroEdit ? 'Done editing' : '✎ Notes'}</button>
+            <button id="btn-edit-intro" class="btn xs ghost">${inlineIntroEdit ? 'Done editing' : `${ICO.edit}<span>Notes</span>`}</button>
           </div>
         </div>
 
@@ -3024,7 +3342,7 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
           <div class="intro-notes">
             <ul>${notesLines.map((line) => `<li>${esc(line.replace(/^[•\-*]\s*/, ''))}</li>`).join('')}</ul>
           </div>` : `
-          <p class="muted" style="margin:0.75rem 0 0">Tap <strong>✎ Notes</strong> if you want to read your speaker introduction right from this screen.</p>`)}
+          <p class="muted" style="margin:0.75rem 0 0">Tap <strong>Notes</strong> if you want to read your speaker introduction right from this screen.</p>`)}
 
         ${rt.introStartedAt ? `
           <div class="intro-progress-wrap">
@@ -3039,12 +3357,12 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
         <div class="autostart-row">
           <span class="autostart-label">Hands-free auto-start (while introducing)</span>
           <div class="autostart-btns">
-            <button class="btn small" data-delay="5">⏳ 5s delay</button>
-            <button class="btn small" data-delay="10">⏳ 10s delay</button>
-            <button class="btn small" data-delay="15">⏳ 15s delay</button>
-            <button id="btn-timed-intro" class="btn small">⏱ Timed intro (${fmtDur(introTimedSec * 1000)})</button>
+            <button class="btn small" data-delay="5">${ICO.clock}<span>5s delay</span></button>
+            <button class="btn small" data-delay="10">${ICO.clock}<span>10s delay</span></button>
+            <button class="btn small" data-delay="15">${ICO.clock}<span>15s delay</span></button>
+            <button id="btn-timed-intro" class="btn small">${ICO.clock}<span>Timed intro (${fmtDur(introTimedSec * 1000)})</span></button>
             <button id="btn-voice-toggle" class="btn small ${voiceActive ? 'accent-outline' : ''}" ${SpeechRec ? '' : 'disabled title="Voice cue requires Chrome or Edge"'}>
-              ${voiceActive ? '🎙 Listening… (Stop)' : '🎙 Voice cue'}
+              ${ICO.mic}<span>${voiceActive ? 'Listening… (Stop)' : 'Voice cue'}</span>
             </button>
           </div>
         </div>
@@ -3067,11 +3385,11 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
 
       <div class="act-foot">
         <div class="adjust">
-          ${rt.index > 0 ? '<button id="btn-back" class="btn ghost">◂ Back</button>' : ''}
-          ${hasMultiple ? '<button id="btn-skip-slot" class="btn ghost" title="Skip absent group or presenter">Skip ⏭</button>' : ''}
+          ${rt.index > 0 ? `<button id="btn-back" class="btn ghost">${ICO.back}<span>Back</span></button>` : ''}
+          ${hasMultiple ? `<button id="btn-skip-slot" class="btn ghost" title="Skip absent group or presenter"><span>Skip</span>${ICO.skipFwd}</button>` : ''}
         </div>
         <div class="foot-btns">
-          <button id="btn-start-talk-now" class="btn primary">▸ Start ${esc(slot.name)} (${slot.talkMin}m)</button>
+          <button id="btn-start-talk-now" class="btn primary">${ICO.playSm}<span>Start ${esc(slot.name)} (${slot.talkMin}m)</span></button>
         </div>
       </div>
     </div>`;
@@ -3134,7 +3452,7 @@ function renderStage() {
         <button id="btn-prev-preview-date" class="icon-btn" ${pIdx <= 0 ? 'disabled' : ''} title="Previous date">${ICO.back}</button>
         <span class="preview-dock-label">Dry Run · ${esc(pLabel)}</span>
         <button id="btn-next-preview-date" class="icon-btn" ${pIdx < 0 || pIdx >= pDates.length - 1 ? 'disabled' : ''} title="Next date">${ICO.forward}</button>
-        <button id="btn-exit-preview" class="btn xs accent-outline" title="Return to Edit Plan (Esc / F)">Edit</button>
+        <button id="btn-exit-preview" class="btn xs accent-outline" title="Return to Edit Plan (Esc / E / F)">Edit</button>
       </div>`;
   }
 
@@ -3223,7 +3541,7 @@ function renderStage() {
           </div>
           ${slots.length ? `<div class="done-breakdown">${breakdownHTML}</div>` : ''}
           <div class="done-actions">
-            ${rt.index >= 0 ? '<button id="btn-back" class="btn small ghost" title="Back to the last phase">◂ Back</button>' : ''}
+            ${rt.index >= 0 ? `<button id="btn-back" class="btn small ghost" title="Back to the last phase">${ICO.back}<span>Back</span></button>` : ''}
             ${dryRun
               ? '<button id="btn-done-reset-preview" class="btn small">Restart Dry Run</button><button id="btn-done-exit-preview" class="btn small accent-outline">Back to Edit</button>'
               : '<button id="btn-done-history" class="btn small">Run History</button>'}
@@ -3249,7 +3567,7 @@ function renderStage() {
           <div class="trio-right">
             <div class="rail-stack nav-stack">
               <div class="rail-action">
-                <button id="btn-start-now" class="btn primary cta-circle" title="Start now (Space)" aria-label="Start now" ${slots.length ? '' : 'disabled'}>${ICO.forward}</button>
+                <button id="btn-start-now" class="btn primary cta-circle" title="Start now (Space / P)" aria-label="Start now" ${slots.length ? '' : 'disabled'}>${ICO.forward}</button>
                 <span class="rail-cap">Start</span>
               </div>
               <div class="rail-action">
@@ -3264,7 +3582,7 @@ function renderStage() {
           </div>
         </div>
         ${segBarHTML(session, rt)}
-        ${slots.length ? '' : '<p class="muted">No activities yet — tap <strong>✎ Plan</strong> above to add some.</p>'}
+        ${slots.length ? '' : '<p class="muted">No activities yet — tap <strong>Plan</strong> above to add some.</p>'}
       </div>`;
   } else {
     const slot = slots[rt.index];
@@ -3337,18 +3655,7 @@ function renderStage() {
   $('#btn-exit-preview')?.addEventListener('click', () => exitDatePreview());
   $('#btn-done-exit-preview')?.addEventListener('click', () => exitDatePreview());
   $('#btn-done-reset-preview')?.addEventListener('click', () => restartSession());
-  $('#btn-quick-plan')?.addEventListener('click', () => {
-    plannerOpen = !plannerOpen;
-    if (plannerOpen && session.kind === 'class') {
-      const activeDk = activeDateKeyFor(session.data);
-      plannerDateKey = (session.data.datedPlans && session.data.datedPlans[activeDk]) ? activeDk : 'default';
-    }
-    if (!plannerOpen) {
-      plannerSubpanel = null;
-      flushPendingSync(false);
-    }
-    renderStage();
-  });
+  $('#btn-quick-plan')?.addEventListener('click', togglePlannerDrawer);
   $('#btn-close-planner')?.addEventListener('click', () => {
     plannerOpen = false;
     plannerSubpanel = null;
@@ -3449,7 +3756,17 @@ function renderStage() {
     plannerEl.addEventListener('mousedown', (e) => {
       if (e.target.closest('.plan-suggest-chip')) e.preventDefault();
     });
-    bindPlanRowDrag(plannerEl);
+    bindPlanRowDrag(plannerEl, (fromIdx, insertAt) => {
+      const s = currentSession();
+      if (!s || s.kind !== 'class') return;
+      const pl = getEditablePlan(s.data, { mutate: true });
+      if (fromIdx < 0 || fromIdx >= pl.activities.length) return;
+      const prevRestMin = currentRestMinFor(s.data, pl);
+      const [moved] = pl.activities.splice(fromIdx, 1);
+      pl.activities.splice(insertAt, 0, moved);
+      enforceLastFill(pl.activities, { prevRestMin });
+      refreshAfterConfigChange();
+    });
     bindCardDragList(plannerEl, {
       listSel: '[data-drag-kind="groups"]',
       itemSel: '.group-edit-card[data-grp]',
@@ -3493,6 +3810,14 @@ function renderStage() {
       if (nameIn) {
         nameIn.focus();
         nameIn.select();
+      }
+    } else if (pendingFocusPlannerSel) {
+      const sel = pendingFocusPlannerSel;
+      pendingFocusPlannerSel = null;
+      const el = plannerEl.querySelector(sel);
+      if (el) {
+        el.focus();
+        if (typeof el.select === 'function') el.select();
       }
     }
   }
@@ -3698,7 +4023,18 @@ function pushPlannerUndo(session, label) {
   if (!session) return;
   const snapshot = session.kind === 'class'
     ? JSON.parse(JSON.stringify({ plan: session.data.plan, datedPlans: session.data.datedPlans || {} }))
-    : JSON.parse(JSON.stringify({ speakers: session.data.speakers, talkMin: session.data.talkMin, qaMin: session.data.qaMin }));
+    : JSON.parse(JSON.stringify({
+      speakers: session.data.speakers,
+      talkMin: session.data.talkMin,
+      qaMin: session.data.qaMin,
+      start: session.data.start,
+      introTimedSec: session.data.introTimedSec,
+      talkWarnMin: session.data.talkWarnMin,
+      qaWarnSec: session.data.qaWarnSec,
+      voiceCues: session.data.voiceCues,
+      handoffPause: session.data.handoffPause,
+      rollUnusedToQa: session.data.rollUnusedToQa,
+    }));
   plannerUndoStack.push({
     sessionId: session.id,
     kind: session.kind,
@@ -3709,19 +4045,41 @@ function pushPlannerUndo(session, label) {
   if (plannerUndoStack.length > 20) plannerUndoStack.shift();
 }
 
+function pushTemplateUndo(label) {
+  plannerUndoStack.push({
+    kind: 'template',
+    label,
+    snapshot: {
+      activitySets: JSON.parse(JSON.stringify(config.activitySets)),
+      expanded: [...expandedTemplateIds],
+    },
+  });
+  if (plannerUndoStack.length > 20) plannerUndoStack.shift();
+}
+
 function performPlannerUndo() {
   const entry = plannerUndoStack.pop();
   if (!entry) return false;
+  if (entry.kind === 'template') {
+    config.activitySets = (entry.snapshot.activitySets || []).map((s) => ({
+      ...s,
+      activities: enforceLastFill(s.activities || []),
+    }));
+    expandedTemplateIds = new Set(entry.snapshot.expanded || []);
+    refreshAfterConfigChange({ structural: true });
+    showToast(`Undid: ${entry.label}`);
+    return true;
+  }
   const target = findSession(entry.sessionId);
   if (!target) return false;
   if (entry.kind === 'class' && target.kind === 'class') {
     target.data.plan = normalizePlanObj(entry.snapshot.plan);
     target.data.datedPlans = entry.snapshot.datedPlans || {};
-    plannerDateKey = entry.dateKey || 'default';
+    if (currentSession()?.id === target.id) {
+      plannerDateKey = entry.dateKey || 'default';
+    }
   } else if (entry.kind === 'conference' && target.kind === 'conference') {
-    target.data.speakers = entry.snapshot.speakers;
-    target.data.talkMin = entry.snapshot.talkMin;
-    target.data.qaMin = entry.snapshot.qaMin;
+    Object.assign(target.data, entry.snapshot);
   }
   refreshAfterConfigChange({ structural: true });
   showToast(`Undid: ${entry.label}`);
@@ -3750,14 +4108,6 @@ function handlePlannerClick(e) {
   if (!btn) return;
   const action = btn.dataset.paction;
 
-  if (action === 'open-sync') {
-    openSettings({ focusSync: true });
-    return;
-  }
-  if (action === 'sync-now') {
-    forcePushNow();
-    return;
-  }
   if (action === 'enter-preview') {
     enterDatePreview(plannerDateKey);
     return;
@@ -3782,7 +4132,9 @@ function handlePlannerClick(e) {
     const spEl = btn.closest('[data-sp]');
     const spId = spEl && spEl.dataset.sp;
     if (action === 'add-sp') {
-      conf.speakers.push({ id: uid(), name: `Presenter ${conf.speakers.length + 1}`, title: '', notes: '' });
+      const sp = { id: uid(), name: `Presenter ${conf.speakers.length + 1}`, title: '', notes: '' };
+      conf.speakers.push(sp);
+      pendingFocusPlannerSel = `[data-sp="${sp.id}"] [data-pfield="sp-name"]`;
     } else if (action === 'del-sp' && spId && conf.speakers.length > 1) {
       const removed = conf.speakers.find((s) => s.id === spId);
       pushPlannerUndo(session, `remove ${removed ? removed.name : 'speaker'}`);
@@ -3790,12 +4142,6 @@ function handlePlannerClick(e) {
       refreshAfterConfigChange();
       showUndoToast(`Removed ${removed ? removed.name : 'speaker'}`);
       return;
-    } else if ((action === 'sp-up' || action === 'sp-down') && spId) {
-      const i = conf.speakers.findIndex((s) => s.id === spId);
-      const j = action === 'sp-up' ? i - 1 : i + 1;
-      if (i >= 0 && j >= 0 && j < conf.speakers.length) {
-        [conf.speakers[i], conf.speakers[j]] = [conf.speakers[j], conf.speakers[i]];
-      }
     } else return;
     refreshAfterConfigChange();
     return;
@@ -3846,6 +4192,15 @@ function handlePlannerClick(e) {
     const dp = dk && cls.datedPlans && cls.datedPlans[dk];
     if (!dp || dp.mode !== 'presentations') return;
     const delta = action === 'sched-inc' ? 1 : -1;
+    if (delta < 0 && dp.presentations.groups.length > 1) {
+      const removed = dp.presentations.groups[dp.presentations.groups.length - 1];
+      pushPlannerUndo(session, `remove "${removed.name}"`);
+      resizePresGroups(cls, dk, dp.presentations, dp.presentations.groups.length + delta);
+      plannerDateKey = dk;
+      refreshAfterConfigChange();
+      showUndoToast(`Removed "${removed.name}"`);
+      return;
+    }
     resizePresGroups(cls, dk, dp.presentations, dp.presentations.groups.length + delta);
     plannerDateKey = dk;
     refreshAfterConfigChange();
@@ -3977,14 +4332,6 @@ function handlePlannerClick(e) {
       return;
     }
     undoToastMsg = `Scaled activities to fit ${dur}m`;
-  } else if ((action === 'act-up' || action === 'act-down') && actId) {
-    const prevRestMin = currentRestMinFor(cls, plan);
-    const i = plan.activities.findIndex((a) => a.id === actId);
-    const j = action === 'act-up' ? i - 1 : i + 1;
-    if (i >= 0 && j >= 0 && j < plan.activities.length) {
-      [plan.activities[i], plan.activities[j]] = [plan.activities[j], plan.activities[i]];
-      enforceLastFill(plan.activities, { prevRestMin });
-    }
   } else if (action === 'confirm-save-template') {
     const nameIn = $('#save-tpl-name');
     const name = (nameIn ? nameIn.value : '').trim();
@@ -4004,9 +4351,17 @@ function handlePlannerClick(e) {
   } else if (action === 'step-pres') {
     const p = plan.presentations;
     const target = btn.dataset.target;
-    const delta = Number(btn.dataset.delta) || 0;
+    const rawDelta = Number(btn.dataset.delta) || 0;
+    const delta = rawDelta * (target !== 'groups' && e.shiftKey ? 5 : 1);
     if (target === 'groups') {
-      resizePresGroups(cls, plannerDateKey, p, p.groups.length + delta);
+      if (delta < 0 && p.groups.length > 1) {
+        const removed = p.groups[p.groups.length - 1];
+        pushPlannerUndo(session, `remove "${removed.name}"`);
+        resizePresGroups(cls, plannerDateKey, p, p.groups.length + delta);
+        undoToastMsg = `Removed "${removed.name}"`;
+      } else {
+        resizePresGroups(cls, plannerDateKey, p, p.groups.length + delta);
+      }
     } else if (target === 'ann') {
       p.announceMin = Math.max(0, Math.min(30, (p.announceMin || 0) + delta));
     } else if (target === 'talk') {
@@ -4017,16 +4372,24 @@ function handlePlannerClick(e) {
       if (plannerDateKey === 'default' || !p.customTiming) syncSharedPresentationRules(cls, p);
     } else return;
   } else if (action === 'add-grp') {
-    resizePresGroups(cls, plannerDateKey, plan.presentations, plan.presentations.groups.length + 1);
+    const prevLen = plan.presentations.groups.length;
+    resizePresGroups(cls, plannerDateKey, plan.presentations, prevLen + 1);
+    const added = plan.presentations.groups[plan.presentations.groups.length - 1];
+    if (added && plan.presentations.groups.length > prevLen) {
+      pendingFocusPlannerSel = `[data-grp="${added.id}"] [data-pfield="grp-name"]`;
+    }
   } else if (action === 'autofit-pres') {
     const p = plan.presentations;
+    pushPlannerUndo(session, 'Auto-fit Talk');
     const avail = Math.max(p.groups.length, sessionDurationMin(session) - (p.announceMin || 0));
     const perGroup = Math.max(1, Math.floor(avail / p.groups.length));
     p.talkMin = Math.max(1, perGroup - p.qaMin);
     if (p.talkMin + p.qaMin > perGroup) p.qaMin = Math.max(0, perGroup - p.talkMin);
     if (plannerDateKey === 'default' || !p.customTiming) syncSharedPresentationRules(cls, p);
+    undoToastMsg = `Auto-fit Talk to ${p.talkMin}m`;
   } else if (action === 'autofit-pres-all') {
     const p = plan.presentations;
+    pushPlannerUndo(session, 'Auto-fit linked days');
     const dur = sessionDurationMin(session);
     const linkedList = presentationDatesFor(cls)
       .map((dk) => cls.datedPlans[dk]?.presentations)
@@ -4040,7 +4403,7 @@ function handlePlannerClick(e) {
     p.talkMin = Math.max(1, tightestPerGroup - p.qaMin);
     if (p.talkMin + p.qaMin > tightestPerGroup) p.qaMin = Math.max(0, tightestPerGroup - p.talkMin);
     syncSharedPresentationRules(cls, p);
-    showToast(`Auto-fit Talk to ${p.talkMin}m across ${targets.length} linked ${targets.length === 1 ? 'day' : 'days'}`);
+    undoToastMsg = `Auto-fit Talk to ${p.talkMin}m across ${targets.length} linked ${targets.length === 1 ? 'day' : 'days'}`;
   } else if (action === 'shuffle-groups') {
     pushPlannerUndo(session, 'shuffle groups');
     const groups = plan.presentations.groups;
@@ -4102,23 +4465,17 @@ function handlePlannerClick(e) {
       plannerSubpanel = 'groups';
       undoToastMsg = `Loaded ${plan.presentations.groups.length} groups`;
     }
-  } else if (action === 'grp-up' || action === 'grp-down' || action === 'del-grp') {
+  } else if (action === 'del-grp') {
     const grpEl = btn.closest('[data-grp]');
     const grpId = grpEl && grpEl.dataset.grp;
     const groups = plan.presentations.groups;
     const i = groups.findIndex((g) => g.id === grpId);
-    if (i < 0) return;
-    if (action === 'del-grp' && groups.length > 1) {
-      const removed = groups[i];
-      pushPlannerUndo(session, `remove "${removed.name}"`);
-      groups.splice(i, 1);
-      if (plannerDateKey !== 'default') renumberGenericGroupsAcrossDates(cls);
-      undoToastMsg = `Removed "${removed.name}"`;
-    } else if (action === 'grp-up' && i > 0) {
-      [groups[i - 1], groups[i]] = [groups[i], groups[i - 1]];
-    } else if (action === 'grp-down' && i < groups.length - 1) {
-      [groups[i], groups[i + 1]] = [groups[i + 1], groups[i]];
-    } else return;
+    if (i < 0 || groups.length <= 1) return;
+    const removed = groups[i];
+    pushPlannerUndo(session, `remove "${removed.name}"`);
+    groups.splice(i, 1);
+    if (plannerDateKey !== 'default') renumberGenericGroupsAcrossDates(cls);
+    undoToastMsg = `Removed "${removed.name}"`;
   } else if (action === 'apply-selected') {
     if (!selectedApplyTargets.size) {
       showToast('Select at least one class first', true);
@@ -4209,12 +4566,6 @@ function syncActivityNameInStage(cls, act) {
       if (segName) segName.textContent = displayName;
       layoutSegLabels(true);
     }
-    const session = currentSession();
-    const rt = session && rtFor(session.id);
-    if (rt && !rt.done && rt.index === idx) {
-      const activeTitle = $('#act-name');
-      if (activeTitle) activeTitle.textContent = displayName;
-    }
   }
 }
 
@@ -4247,10 +4598,46 @@ function handlePlannerKeydown(e) {
     return;
   }
 
-  const input = e.target.closest('input[data-pfield="act-name"], input[data-pfield="act-min"]');
-  if (!input) return;
   const session = currentSession();
-  if (!session || session.kind !== 'class') return;
+  if (!session) return;
+
+  // Alt+Up/Down reorder for Presentation groups and Conference speakers
+  if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    const grpIn = e.target.closest('input[data-pfield="grp-name"], input[data-pfield="grp-title"]');
+    if (grpIn && session.kind === 'class') {
+      const grpEl = grpIn.closest('[data-grp]');
+      const grpId = grpEl && grpEl.dataset.grp;
+      const pl = getEditablePlan(session.data, { mutate: true });
+      const groups = pl.presentations.groups;
+      const i = groups.findIndex((g) => g.id === grpId);
+      const j = e.key === 'ArrowUp' ? i - 1 : i + 1;
+      if (i >= 0 && j >= 0 && j < groups.length) {
+        e.preventDefault();
+        [groups[i], groups[j]] = [groups[j], groups[i]];
+        pendingFocusPlannerSel = `[data-grp="${grpId}"] [data-pfield="${grpIn.dataset.pfield}"]`;
+        refreshAfterConfigChange();
+      }
+      return;
+    }
+    const spIn = e.target.closest('input[data-pfield="sp-name"], input[data-pfield="sp-title"]');
+    if (spIn && session.kind === 'conference') {
+      const spEl = spIn.closest('[data-sp]');
+      const spId = spEl && spEl.dataset.sp;
+      const speakers = session.data.speakers;
+      const i = speakers.findIndex((s) => s.id === spId);
+      const j = e.key === 'ArrowUp' ? i - 1 : i + 1;
+      if (i >= 0 && j >= 0 && j < speakers.length) {
+        e.preventDefault();
+        [speakers[i], speakers[j]] = [speakers[j], speakers[i]];
+        pendingFocusPlannerSel = `[data-sp="${spId}"] [data-pfield="${spIn.dataset.pfield}"]`;
+        refreshAfterConfigChange();
+      }
+      return;
+    }
+  }
+
+  const input = e.target.closest('input[data-pfield="act-name"], input[data-pfield="act-min"]');
+  if (!input || session.kind !== 'class') return;
 
   if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
     e.preventDefault();
@@ -4358,92 +4745,82 @@ function bindCardDragList(root, { listSel, itemSel, onReorder }) {
   });
 }
 
-function bindPlanRowDrag(plannerEl) {
-  const list = plannerEl.querySelector('.plan-rows-editable');
-  if (!list) return;
+function bindPlanRowDrag(rootEl, onReorder) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll('.plan-rows-editable').forEach((list) => {
+    list.addEventListener('pointerdown', (e) => {
+      const handle = e.target.closest('.plan-drag-handle');
+      if (!handle) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const row = handle.closest('.plan-row[data-act]');
+      const rows = [...list.querySelectorAll('.plan-row[data-act]')];
+      if (!row || rows.length < 2) return;
 
-  list.addEventListener('pointerdown', (e) => {
-    const handle = e.target.closest('.plan-drag-handle');
-    if (!handle) return;
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const row = handle.closest('.plan-row[data-act]');
-    const rows = [...list.querySelectorAll('.plan-row[data-act]')];
-    if (!row || rows.length < 2) return;
-
-    e.preventDefault();
-    const fromIdx = rows.indexOf(row);
-    const startY = e.clientY;
-    const mids = rows.map((r) => {
-      const b = r.getBoundingClientRect();
-      return b.top + b.height / 2;
-    });
-    const gaps = [...list.querySelectorAll('.plan-insert-gap[data-gap]')];
-
-    let dragging = false;
-    let dropIdx = fromIdx;
-
-    const updateDropIndicator = (clientY) => {
-      let nextDrop = rows.length;
-      for (let i = 0; i < mids.length; i++) {
-        if (clientY < mids[i]) {
-          nextDrop = i;
-          break;
-        }
-      }
-      dropIdx = nextDrop;
-      const isNoOp = dropIdx === fromIdx || dropIdx === fromIdx + 1;
-      gaps.forEach((g) => {
-        const gIdx = Number(g.dataset.gap);
-        g.classList.toggle('is-drop-target', !isNoOp && gIdx === dropIdx);
+      e.preventDefault();
+      const fromIdx = rows.indexOf(row);
+      const startY = e.clientY;
+      const mids = rows.map((r) => {
+        const b = r.getBoundingClientRect();
+        return b.top + b.height / 2;
       });
-    };
+      const gaps = [...list.querySelectorAll('.plan-insert-gap[data-gap]')];
 
-    try { handle.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      let dragging = false;
+      let dropIdx = fromIdx;
 
-    const onMove = (ev) => {
-      const dy = ev.clientY - startY;
-      if (!dragging && Math.abs(dy) < 4) return;
-      if (!dragging) {
-        dragging = true;
-        list.classList.add('is-reordering');
-        row.classList.add('is-dragging');
-      }
-      row.style.transform = `translateY(${dy}px) scale(1.01)`;
-      updateDropIndicator(ev.clientY);
-    };
-
-    const finish = (commit) => {
-      handle.removeEventListener('pointermove', onMove);
-      handle.removeEventListener('pointerup', onUp);
-      handle.removeEventListener('pointercancel', onCancel);
-      try { handle.releasePointerCapture(e.pointerId); } catch { /* noop */ }
-      list.classList.remove('is-reordering');
-      row.classList.remove('is-dragging');
-      row.style.transform = '';
-      gaps.forEach((g) => g.classList.remove('is-drop-target'));
-
-      if (commit && dragging && dropIdx !== fromIdx && dropIdx !== fromIdx + 1) {
-        const session = currentSession();
-        if (session && session.kind === 'class') {
-          const plan = getEditablePlan(session.data, { mutate: true });
-          if (fromIdx >= 0 && fromIdx < plan.activities.length) {
-            const prevRestMin = currentRestMinFor(session.data, plan);
-            const [moved] = plan.activities.splice(fromIdx, 1);
-            const insertAt = dropIdx > fromIdx ? dropIdx - 1 : dropIdx;
-            plan.activities.splice(insertAt, 0, moved);
-            enforceLastFill(plan.activities, { prevRestMin });
-            refreshAfterConfigChange();
+      const updateDropIndicator = (clientY) => {
+        let nextDrop = rows.length;
+        for (let i = 0; i < mids.length; i++) {
+          if (clientY < mids[i]) {
+            nextDrop = i;
+            break;
           }
         }
-      }
-    };
+        dropIdx = nextDrop;
+        const isNoOp = dropIdx === fromIdx || dropIdx === fromIdx + 1;
+        gaps.forEach((g) => {
+          const gIdx = Number(g.dataset.gap);
+          g.classList.toggle('is-drop-target', !isNoOp && gIdx === dropIdx);
+        });
+      };
 
-    const onUp = () => finish(true);
-    const onCancel = () => finish(false);
+      try { handle.setPointerCapture(e.pointerId); } catch { /* noop */ }
 
-    handle.addEventListener('pointermove', onMove);
-    handle.addEventListener('pointerup', onUp);
-    handle.addEventListener('pointercancel', onCancel);
+      const onMove = (ev) => {
+        const dy = ev.clientY - startY;
+        if (!dragging && Math.abs(dy) < 4) return;
+        if (!dragging) {
+          dragging = true;
+          list.classList.add('is-reordering');
+          row.classList.add('is-dragging');
+        }
+        row.style.transform = `translateY(${dy}px) scale(1.01)`;
+        updateDropIndicator(ev.clientY);
+      };
+
+      const finish = (commit) => {
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onCancel);
+        try { handle.releasePointerCapture(e.pointerId); } catch { /* noop */ }
+        list.classList.remove('is-reordering');
+        row.classList.remove('is-dragging');
+        row.style.transform = '';
+        gaps.forEach((g) => g.classList.remove('is-drop-target'));
+
+        if (commit && dragging && dropIdx !== fromIdx && dropIdx !== fromIdx + 1) {
+          const insertAt = dropIdx > fromIdx ? dropIdx - 1 : dropIdx;
+          onReorder(fromIdx, insertAt, list);
+        }
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onCancel);
+    });
   });
 }
 
@@ -4521,7 +4898,16 @@ function handlePlannerChange(e) {
   else if (field === 'act-min' && act) act.min = Math.max(1, Math.round(Number(input.value) || 1));
   else if (field === 'p-ann') { p.announceMin = Math.max(0, Math.min(30, Math.round(Number(input.value) || 0))); }
   else if (field === 'p-count') {
-    resizePresGroups(cls, plannerDateKey, p, input.value);
+    const nextCount = Math.max(1, Math.min(15, Math.round(Number(input.value) || 1)));
+    const diffRemoved = p.groups.length - nextCount;
+    if (diffRemoved > 0) {
+      pushPlannerUndo(session, `reduce to ${nextCount} group${nextCount === 1 ? '' : 's'}`);
+      resizePresGroups(cls, plannerDateKey, p, nextCount);
+      refreshAfterConfigChange();
+      showUndoToast(`Removed ${diffRemoved} group${diffRemoved === 1 ? '' : 's'}`);
+      return;
+    }
+    resizePresGroups(cls, plannerDateKey, p, nextCount);
   } else if (field === 'p-talk') { p.talkMin = Math.max(1, Math.min(60, Math.round(Number(input.value) || 1))); presRuleChanged = true; }
   else if (field === 'p-qa') { p.qaMin = Math.max(0, Math.min(30, Math.round(Number(input.value) || 0))); presRuleChanged = true; }
   else if (field === 'p-talk-warn') { p.talkWarnMin = Math.max(0, Math.round(Number(input.value) || 0)); presRuleChanged = true; }
@@ -4541,6 +4927,7 @@ function handlePlannerChange(e) {
     if (!targetPlan || targetPlan.mode !== 'presentations' || targetDk === plannerDateKey) return;
     const idx = p.groups.findIndex((g) => g.id === grp.id);
     if (idx < 0) return;
+    pushPlannerUndo(session, `move "${grp.name}" to ${fmtShortISODate(targetDk)}`);
     const [moved] = p.groups.splice(idx, 1);
     targetPlan.presentations.groups.push(moved);
     const oldDk = plannerDateKey;
@@ -4550,7 +4937,9 @@ function handlePlannerChange(e) {
       plannerDateKey = targetDk;
     }
     if (wasGeneric) renumberGenericGroupsAcrossDates(cls);
-    showToast(`Moved "${moved.name}" → ${fmtShortISODate(targetDk)}`);
+    refreshAfterConfigChange();
+    showUndoToast(`Moved "${moved.name}" → ${fmtShortISODate(targetDk)}`);
+    return;
   } else if (field === 'grp-name' && grp) grp.name = input.value.trim() || 'Group';
   else if (field === 'grp-title' && grp) grp.title = input.value.trim();
   else if (field === 'grp-notes' && grp) grp.notes = input.value;
@@ -5229,9 +5618,17 @@ function positionSegTimes() {
       } else if (idx >= blocks.length) {
         el.style.left = '100%';
       } else {
-        const lr = blocks[idx - 1]?.getBoundingClientRect();
-        const rr = blocks[idx]?.getBoundingClientRect();
-        if (lr && rr && lr.width > 0 && rr.width > 0) {
+        let lr = null;
+        for (let k = idx - 1; k >= 0; k--) {
+          const r = blocks[k]?.getBoundingClientRect();
+          if (r && r.width > 0) { lr = r; break; }
+        }
+        let rr = null;
+        for (let k = idx; k < blocks.length; k++) {
+          const r = blocks[k]?.getBoundingClientRect();
+          if (r && r.width > 0) { rr = r; break; }
+        }
+        if (lr && rr) {
           const midPx = ((lr.right + rr.left) / 2) - barRect.left;
           el.style.left = `${midPx.toFixed(1)}px`;
         }
@@ -5294,7 +5691,7 @@ function layoutSegLabels(force = false) {
   const barRect = bar.getBoundingClientRect();
   if (barRect.width <= 0) return;
 
-  const segs = [...bar.querySelectorAll('.seg[data-i]')].filter(
+  const segs = [...bar.querySelectorAll('.seg[data-i], #seg-buffer')].filter(
     (s) => !s.classList.contains('empty') && s.style.display !== 'none'
   );
   if (!segs.length) {
@@ -5308,13 +5705,15 @@ function layoutSegLabels(force = false) {
     const w = Math.round(s.getBoundingClientRect().width);
     const nm = s.querySelector('.seg-name')?.textContent || '';
     const st = `${s.classList.contains('current') ? 1 : 0}${s.classList.contains('done') ? 1 : 0}${s.classList.contains('warning') ? 1 : 0}${s.classList.contains('overdue') ? 1 : 0}`;
-    return `${s.dataset.i}:${w}:${nm}:${st}`;
+    return `${s.dataset.i || s.id}:${w}:${nm}:${st}`;
   }).join(',')}`;
 
   if (!force && sig === lastSegLayoutSig) {
     // Fast path: keep live duration text synced inside any existing callout pills
-    calloutsEl.querySelectorAll('.seg-callout-pill[data-i]').forEach((pill) => {
-      const seg = bar.querySelector(`.seg[data-i="${pill.dataset.i}"]`);
+    calloutsEl.querySelectorAll('.seg-callout-pill').forEach((pill) => {
+      const seg = pill.dataset.i != null
+        ? bar.querySelector(`.seg[data-i="${pill.dataset.i}"]`)
+        : (pill.dataset.segBuf ? $('#seg-buffer') : null);
       const durSpan = pill.querySelector('.seg-callout-dur');
       if (seg && durSpan && seg.dataset.tipDur) durSpan.textContent = seg.dataset.tipDur;
     });
@@ -5349,8 +5748,10 @@ function layoutSegLabels(force = false) {
     const stateClasses = ['current', 'done', 'warning', 'overdue']
       .filter((c) => seg.classList.contains(c))
       .join(' ');
+    const isBuf = seg.id === 'seg-buffer';
     narrowItems.push({
-      idx: seg.dataset.i,
+      idx: isBuf ? '' : seg.dataset.i,
+      isBuf,
       tone: seg.dataset.tone || '0',
       name: (seg.dataset.tipName || nameEl.textContent || '').trim() || 'Activity',
       dur: seg.dataset.tipDur || (seg.querySelector('.seg-dur')?.textContent || '').trim(),
@@ -5369,7 +5770,7 @@ function layoutSegLabels(force = false) {
   calloutsEl.classList.remove('hidden');
   calloutsEl.innerHTML = narrowItems.map((it, k) => `
     <span class="seg-callout-stem" data-k="${k}" data-tone="${esc(it.tone)}" aria-hidden="true"></span>
-    <button type="button" class="seg-callout-pill ${it.stateClasses}" data-k="${k}" data-i="${esc(it.idx)}" data-tone="${esc(it.tone)}">
+    <button type="button" class="seg-callout-pill ${it.stateClasses}" data-k="${k}" ${it.isBuf ? 'data-seg-buf="1"' : `data-i="${esc(it.idx)}"`} data-tone="${esc(it.tone)}">
       <span class="seg-callout-dot" aria-hidden="true"></span>
       <span class="seg-callout-name">${esc(it.name)}</span>
       ${it.dur ? `<span class="seg-callout-dur">${esc(it.dur)}</span>` : ''}
@@ -5434,7 +5835,7 @@ function bindSegTooltips() {
     if (segBarDragging || !el) { hideTip(); return; }
     let src = el;
     if (el.classList.contains('seg-callout-pill')) {
-      src = bar.querySelector(`.seg[data-i="${el.dataset.i}"]`) || el;
+      src = el.dataset.segBuf ? ($('#seg-buffer') || el) : (bar.querySelector(`.seg[data-i="${el.dataset.i}"]`) || el);
     }
     const name = (src.dataset.tipName || src.querySelector('.seg-name, .seg-compound-head, .seg-callout-name')?.textContent || '').trim();
     if (!name) { hideTip(); return; }
@@ -5466,7 +5867,7 @@ function bindSegTooltips() {
   wrap.addEventListener('pointerover', (e) => {
     if (e.pointerType !== 'mouse') return;
     if (e.target.closest('.seg-handle')) { hideTip(); return; }
-    const target = e.target.closest('.seg[data-i], .seg-compound[data-ci], .seg-callout-pill[data-i]');
+    const target = e.target.closest('.seg[data-i], .seg-compound[data-ci], #seg-buffer, .seg-callout-pill');
     if (!target) { hideTip(); return; }
     if (target !== activeTarget) showTipFor(target);
   });
@@ -5978,6 +6379,10 @@ function updateDynamic() {
           const bufPct = (bufMs / totalMs) * 100;
           bufEl.style.flexBasis = bufPct.toFixed(3) + '%';
           bufEl.classList.toggle('empty', bufMs <= 500);
+          bufEl.dataset.tipName = 'Buffer';
+          bufEl.dataset.tipDur = formatSegDurCompact(bufMs);
+          if (bufMs > 500) bufEl.dataset.tipWindow = `${fmtHM(lastSlotEnd)}–${fmtHM(Math.max(lastSlotEnd, proj.classEnd))}`;
+          else delete bufEl.dataset.tipWindow;
           const bufDurEl = $('#seg-buffer-dur');
           if (bufDurEl) bufDurEl.innerHTML = durationSmallSecHTML(bufMs);
         }
@@ -6017,6 +6422,8 @@ function updateDynamic() {
         comp.style.flexBasis = ((slotDurs[i] / totalMs) * 100).toFixed(3) + '%';
         comp.style.display = rt.skipped[i] ? 'none' : '';
         comp.classList.toggle('current', !rt.done && i === rt.index);
+        comp.dataset.tipDur = formatSegDurCompact(slotDurs[i]);
+        if (proj.win[i]) comp.dataset.tipWindow = `${fmtHM(proj.win[i].s)}–${fmtHM(proj.win[i].e)}`;
         const talkSub = comp.querySelector('[data-sub="talk"]');
         const qaSub = comp.querySelector('[data-sub="qa"]');
 
@@ -6142,6 +6549,49 @@ function confirmSetupTwoTap(key, btn, armedLabel) {
   return false;
 }
 
+function syncDisplayTogglesFromPrefs() {
+  const optAwake = $('#opt-keep-awake');
+  const optDim = $('#opt-dim-fs');
+  const optWarn = $('#opt-warn-chime');
+  const optFlash = $('#opt-visual-flash');
+  const optRoll = $('#opt-roll-digits');
+  const optAura = $('#opt-phase-aura');
+  const optColorArc = $('#opt-color-arc');
+  if (optAwake) optAwake.checked = Boolean(prefs.keepAwake);
+  if (optDim) optDim.checked = Boolean(prefs.dimFs);
+  if (optWarn) optWarn.checked = Boolean(prefs.warnChime);
+  if (optFlash) optFlash.checked = prefs.visualFlash !== false;
+  if (optRoll) optRoll.checked = prefs.rollDigits !== false;
+  if (optAura) optAura.checked = prefs.phaseAura !== false;
+  if (optColorArc) optColorArc.checked = prefs.colorArc !== false;
+}
+
+function applyImportedPrefs(rawPrefs) {
+  if (!rawPrefs || typeof rawPrefs !== 'object') return false;
+  const defaults = defaultPrefs();
+  let changed = false;
+  SYNCABLE_PREF_KEYS.forEach((k) => {
+    if (rawPrefs[k] !== undefined && typeof rawPrefs[k] === typeof defaults[k] && prefs[k] !== rawPrefs[k]) {
+      prefs[k] = rawPrefs[k];
+      changed = true;
+    }
+  });
+  if (!changed) return false;
+  savePrefs();
+  applyTheme();
+  applyDisplayPrefs();
+  updateSoundButton();
+  syncDisplayTogglesFromPrefs();
+  document.body.classList.toggle('dim-fs', Boolean(prefs.dimFs));
+  if (prefs.keepAwake) ensureWakeLock();
+  else releaseWakeLock();
+  renderTimerFontPicker();
+  renderBarStylePicker();
+  renderSoundSettings();
+  broadcastDisplayState(true);
+  return true;
+}
+
 function setSettingsTab(tab) {
   const valid = ['schedule', 'display', 'templates', 'sync'];
   settingsTab = valid.includes(tab) ? tab : 'schedule';
@@ -6155,6 +6605,8 @@ function setSettingsTab(tab) {
     p.classList.toggle('hidden', p.dataset.spane !== settingsTab);
   });
   if (settingsTab === 'display') {
+    syncDisplayTogglesFromPrefs();
+    renderTimerFontPicker();
     renderBarStylePicker();
     renderSoundSettings();
     ensureBarShaderLoop();
@@ -6201,7 +6653,7 @@ function renderSettings() {
             <option value="regular" ${c.plan.mode === 'regular' ? 'selected' : ''}>Regular</option>
             <option value="presentations" ${c.plan.mode === 'presentations' ? 'selected' : ''}>Presentations</option>
           </select>
-          <button type="button" class="icon-btn" data-action="del-class" title="Remove class">${ICO.x}</button>
+          <button type="button" class="icon-btn del" data-action="del-class" title="Remove class">${ICO.x}</button>
         </div>
         <div class="class-card-foot">
           <div class="class-days">
@@ -6225,58 +6677,96 @@ function renderSettings() {
       <input class="in" data-field="sconf-name" value="${esc(conf.name)}" placeholder="Conference name">
       <input class="in" style="max-width:7.2rem;flex:0 0 auto" data-field="sconf-start" type="time" value="${esc(conf.start || '')}" title="Optional auto-start time">
       <span class="unit">${conf.talkMin}m + ${conf.qaMin}m · ${conf.speakers.length} speaker${conf.speakers.length === 1 ? '' : 's'}</span>
-      <button type="button" class="icon-btn" data-action="del-conf" title="Remove conference">${ICO.x}</button>
-    </div>`).join('') || '<p class="muted">No conferences yet.</p>';
+      <button type="button" class="icon-btn del" data-action="del-conf" title="Remove conference">${ICO.x}</button>
+    </div>`).join('') || '<p class="muted">No conferences yet. Click <strong>+ New conference</strong> above to add one.</p>';
 
   const setsList = $('#sets-list');
+  const activeCls = currentSession()?.kind === 'class' ? currentSession().data : null;
+  const tplSuggests = computeHistorySuggestions(activeCls).frequentActivities.slice(0, 5);
+  const tplSuggestHTML = tplSuggests.length ? `
+    <div class="plan-row-suggest" aria-label="Frequent activities">
+      <span class="plan-row-suggest-lbl">Quick pick</span>
+      ${tplSuggests.map((fa) => `
+        <button type="button" class="plan-suggest-chip" data-action="fill-row-suggest" data-name="${esc(fa.name)}" data-min="${fa.min}" data-fill="${fa.fill ? '1' : '0'}">
+          <span>${esc(fa.name)}</span>
+          <span class="unit">${fa.fill ? 'Rest' : `${fa.min}m`}</span>
+        </button>`).join('')}
+    </div>` : '';
+
+  const renderTplInsertGap = (total, idx) => {
+    const title = idx === 0
+      ? 'Insert activity at top'
+      : (idx === total ? 'Add activity at end' : 'Insert activity here');
+    const pill = idx === 0 ? 'Insert at top' : (idx === total ? 'Add at end' : 'Insert');
+    return `
+      <div class="plan-insert-gap" data-gap="${idx}">
+        <button type="button" class="plan-insert-btn" data-action="insert-act" data-insert-at="${idx}" title="${title}" aria-label="${title}">
+          <span class="plan-insert-line"></span>
+          <span class="plan-insert-pill">${ICO.plus}<span>${pill}</span></span>
+          <span class="plan-insert-line"></span>
+        </button>
+      </div>`;
+  };
+
   setsList.innerHTML = config.activitySets.map((s) => {
     enforceLastFill(s.activities);
     const total = s.activities.reduce((sum, a, idx) => sum + (idx === s.activities.length - 1 ? 0 : (a.min || 0)), 0);
     const isOpen = expandedTemplateIds.has(s.id);
+    const count = s.activities.length;
     return `
       <div class="set-card" data-set="${s.id}">
         <div class="set-head">
           <input class="in set-name" data-field="set-name" value="${esc(s.name)}" placeholder="Template name">
-          <span class="set-total">${s.activities.length} items · ${s.activities.length > 1 ? `${total}m + Rest` : 'Rest'}</span>
+          <span class="set-total">${count} item${count === 1 ? '' : 's'} · ${count > 1 ? `${total}m + Rest` : 'Rest'}</span>
           <button type="button" class="btn xs ${isOpen ? 'accent-outline' : 'ghost'}" data-action="toggle-set-edit">${isOpen ? 'Done' : 'Edit'}</button>
-          <button type="button" class="icon-btn" data-action="del-set" title="Delete template">${ICO.x}</button>
+          <button type="button" class="icon-btn del" data-action="del-set" title="Delete template">${ICO.x}</button>
         </div>
         ${isOpen ? `
-          <div class="set-acts plan-drag-list" data-drag-kind="template" data-set-id="${s.id}">
+          <div class="set-acts plan-rows plan-rows-editable" data-set-id="${s.id}">
+            ${renderTplInsertGap(count, 0)}
             ${s.activities.map((a, i) => `
-              <div class="plan-row plan-drag-item" data-act="${a.id}">
-                <button type="button" class="plan-drag-handle" title="Drag to reorder" aria-label="Drag to reorder">${ICO.grip}</button>
+              <div class="plan-row${!(a.name || '').trim() ? ' is-empty' : ''}" data-act="${a.id}">
+                <button type="button" class="plan-drag-handle" title="Drag to reorder (or Alt+↑/↓)" aria-label="Drag to reorder">${ICO.grip}</button>
                 <span class="plan-tone-dot" data-tone="${i % 4}" aria-hidden="true"></span>
-                <input class="in plan-name" data-field="act-name" value="${esc(a.name)}" placeholder="Activity name">
-                ${i === s.activities.length - 1
+                <input class="in plan-name" data-field="act-name" value="${esc(a.name)}" placeholder="Activity name" title="Enter inserts below · Alt+↑/↓ reorders">
+                ${i === count - 1
                   ? `<span class="rest-badge" title="The last activity automatically fills the remaining class time">Rest</span>`
-                  : `<span class="plan-min-wrap"><input class="in plan-min" data-field="act-min" type="number" min="1" value="${a.min}"><span class="unit">m</span></span>`
+                  : `<span class="plan-min-stepper">
+                       <button type="button" class="plan-step-btn" data-action="step-act-min" data-delta="-1" title="Decrease 1m (Shift: −5m)" aria-label="Decrease minutes">−</button>
+                       <input class="in plan-min" data-field="act-min" type="number" min="1" value="${a.min}" title="Enter inserts below · Alt+↑/↓ reorders">
+                       <span class="unit">m</span>
+                       <button type="button" class="plan-step-btn" data-action="step-act-min" data-delta="1" title="Increase 1m (Shift: +5m)" aria-label="Increase minutes">+</button>
+                     </span>`
                 }
                 <div class="row-btn-group">
-                  <button type="button" class="icon-btn" data-action="act-up" title="Move up" ${i === 0 ? 'disabled' : ''}>${ICO.arrowUp}</button>
-                  <button type="button" class="icon-btn" data-action="act-down" title="Move down" ${i === s.activities.length - 1 ? 'disabled' : ''}>${ICO.arrowDown}</button>
-                  <button type="button" class="icon-btn del" data-action="del-act" title="Remove activity" ${s.activities.length <= 1 ? 'disabled' : ''}>${ICO.x}</button>
+                  <button type="button" class="icon-btn" data-action="dup-act" title="Duplicate activity">${ICO.copy}</button>
+                  <button type="button" class="icon-btn del" data-action="del-act" title="Remove activity" ${count <= 1 ? 'disabled' : ''}>${ICO.x}</button>
                 </div>
-              </div>`).join('')}
-            <div>
-              <button type="button" class="btn xs" data-action="add-act">${ICO.plus}<span>Activity</span></button>
-            </div>
+                ${tplSuggestHTML}
+              </div>
+              ${renderTplInsertGap(count, i + 1)}`).join('')}
           </div>` : ''}
       </div>`;
-  }).join('') || '<p class="muted">No saved templates yet. Create one here or click <strong>Save template</strong> inside Quick Plan.</p>';
+  }).join('') || '<p class="muted">No saved templates yet. Create one here or click <strong>Save template</strong> inside <strong>Plan</strong>.</p>';
 
-  bindCardDragList(setsList, {
-    listSel: '[data-drag-kind="template"]',
-    itemSel: '.plan-row[data-act]',
-    onReorder: (fromIdx, insertAt, list) => {
-      const tpl = config.activitySets.find((s) => s.id === list.dataset.setId);
-      if (!tpl || fromIdx < 0 || fromIdx >= tpl.activities.length) return;
-      const [moved] = tpl.activities.splice(fromIdx, 1);
-      tpl.activities.splice(insertAt, 0, moved);
-      enforceLastFill(tpl.activities);
-      refreshAfterConfigChange({ structural: true });
-    },
+  bindPlanRowDrag(setsList, (fromIdx, insertAt, list) => {
+    const tpl = config.activitySets.find((s) => s.id === list.dataset.setId);
+    if (!tpl || fromIdx < 0 || fromIdx >= tpl.activities.length) return;
+    const [moved] = tpl.activities.splice(fromIdx, 1);
+    tpl.activities.splice(insertAt, 0, moved);
+    enforceLastFill(tpl.activities, { prevRestMin: 10 });
+    refreshAfterConfigChange({ structural: true });
   });
+
+  if (pendingFocusSetupSel) {
+    const sel = pendingFocusSetupSel;
+    pendingFocusSetupSel = null;
+    const focusEl = $('#panel-body')?.querySelector(sel);
+    if (focusEl) {
+      focusEl.focus();
+      if (typeof focusEl.select === 'function') focusEl.select();
+    }
+  }
 
   const dataSum = $('#data-summary');
   if (dataSum) {
@@ -6306,30 +6796,63 @@ function handleSettingsClick(e) {
   const set = setEl && config.activitySets.find((s) => s.id === setEl.dataset.set);
   const cls = classEl && config.classes.find((c) => c.id === classEl.dataset.class);
 
+  let undoToastMsg = null;
+
   if (action === 'toggle-set-edit' && set) {
     if (expandedTemplateIds.has(set.id)) expandedTemplateIds.delete(set.id);
     else expandedTemplateIds.add(set.id);
     renderSettings();
     return;
-  } else if (action === 'add-act' && set) {
-    set.activities.push({ id: uid(), name: 'New activity', min: 10, fill: false });
+  } else if (action === 'insert-act' && set) {
+    const rawIdx = Number(btn.dataset.insertAt);
+    const insertAt = Number.isFinite(rawIdx)
+      ? Math.max(0, Math.min(set.activities.length, rawIdx))
+      : set.activities.length;
+    const item = { id: uid(), name: '', min: 10, fill: false };
+    set.activities.splice(insertAt, 0, item);
+    enforceLastFill(set.activities, { prevRestMin: 10 });
+    pendingFocusSetupSel = `[data-set="${set.id}"] .plan-row[data-act="${item.id}"] .plan-name`;
+  } else if (action === 'step-act-min' && set && actEl) {
+    const act = set.activities.find((a) => a.id === actEl.dataset.act);
+    if (!act || act.fill) return;
+    const delta = (Number(btn.dataset.delta) || 0) * (e.shiftKey ? 5 : 1);
+    act.min = Math.max(1, Math.min(240, (act.min || 1) + delta));
+  } else if (action === 'fill-row-suggest' && set && actEl) {
+    const act = set.activities.find((a) => a.id === actEl.dataset.act);
+    if (!act) return;
+    const isFill = btn.dataset.fill === '1';
+    act.name = btn.dataset.name || 'Activity';
+    if (!act.fill) {
+      act.min = isFill ? 10 : Math.max(1, Number(btn.dataset.min) || 5);
+    }
     enforceLastFill(set.activities);
+  } else if (action === 'dup-act' && set && actEl) {
+    const idx = set.activities.findIndex((a) => a.id === actEl.dataset.act);
+    if (idx < 0) return;
+    const act = set.activities[idx];
+    const copy = {
+      id: uid(),
+      name: (act.name || '').trim() || 'Activity',
+      min: act.fill ? 10 : Math.max(1, act.min || 5),
+      fill: false,
+    };
+    set.activities.splice(idx + 1, 0, copy);
+    enforceLastFill(set.activities, { prevRestMin: 10 });
+    pendingFocusSetupSel = `[data-set="${set.id}"] .plan-row[data-act="${copy.id}"] .plan-name`;
   } else if (action === 'del-act' && set && actEl && set.activities.length > 1) {
+    const removed = set.activities.find((a) => a.id === actEl.dataset.act);
+    const removedName = (removed && (removed.name || '').trim()) || 'Activity';
+    pushTemplateUndo(`remove "${removedName}"`);
     set.activities = set.activities.filter((a) => a.id !== actEl.dataset.act);
     enforceLastFill(set.activities);
-  } else if ((action === 'act-up' || action === 'act-down') && set && actEl) {
-    const i = set.activities.findIndex((a) => a.id === actEl.dataset.act);
-    const j = action === 'act-up' ? i - 1 : i + 1;
-    if (i >= 0 && j >= 0 && j < set.activities.length) {
-      [set.activities[i], set.activities[j]] = [set.activities[j], set.activities[i]];
-      enforceLastFill(set.activities);
-    }
+    undoToastMsg = `Removed "${removedName}"`;
   } else if (action === 'del-set' && set) {
     e.stopPropagation();
     if (!confirmSetupTwoTap(`del-set:${set.id}`, btn, 'Delete?')) return;
+    pushTemplateUndo(`delete template "${set.name}"`);
     expandedTemplateIds.delete(set.id);
     config.activitySets = config.activitySets.filter((s) => s.id !== set.id);
-    showToast(`Deleted template "${set.name}"`);
+    undoToastMsg = `Deleted template "${set.name}"`;
   } else if (action === 'del-class' && classEl) {
     e.stopPropagation();
     const cname = cls ? cls.name : 'class';
@@ -6358,6 +6881,57 @@ function handleSettingsClick(e) {
   } else {
     return;
   }
+  refreshAfterConfigChange({ structural: true });
+  if (undoToastMsg) showUndoToast(undoToastMsg);
+}
+
+function handleSettingsInput(e) {
+  const input = e.target.closest('input[data-field="act-name"]');
+  if (!input) return;
+  const setEl = input.closest('[data-set]');
+  const actEl = input.closest('[data-act]');
+  const set = setEl && config.activitySets.find((s) => s.id === setEl.dataset.set);
+  const act = set && actEl && set.activities.find((a) => a.id === actEl.dataset.act);
+  if (!act) return;
+  act.name = input.value;
+  if (actEl) actEl.classList.toggle('is-empty', !input.value.trim());
+  markConfigChanged();
+}
+
+function handleSettingsKeydown(e) {
+  const input = e.target.closest('input[data-field="act-name"], input[data-field="act-min"]');
+  if (!input) return;
+  const setEl = input.closest('[data-set]');
+  const actEl = input.closest('[data-act]');
+  const set = setEl && config.activitySets.find((s) => s.id === setEl.dataset.set);
+  if (!set || !actEl) return;
+  const idx = set.activities.findIndex((a) => a.id === actEl.dataset.act);
+  if (idx < 0) return;
+
+  if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    e.preventDefault();
+    const j = e.key === 'ArrowUp' ? idx - 1 : idx + 1;
+    if (j < 0 || j >= set.activities.length) return;
+    const movedId = set.activities[idx].id;
+    [set.activities[idx], set.activities[j]] = [set.activities[j], set.activities[idx]];
+    enforceLastFill(set.activities, { prevRestMin: 10 });
+    pendingFocusSetupSel = `[data-set="${set.id}"] .plan-row[data-act="${movedId}"] .plan-name`;
+    refreshAfterConfigChange({ structural: true });
+    return;
+  }
+
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const act = set.activities[idx];
+  if (input.dataset.field === 'act-name') {
+    act.name = input.value.trim() || 'Activity';
+  } else if (input.dataset.field === 'act-min') {
+    act.min = Math.max(1, Math.round(Number(input.value) || 1));
+  }
+  const item = { id: uid(), name: '', min: 10, fill: false };
+  set.activities.splice(idx + 1, 0, item);
+  enforceLastFill(set.activities, { prevRestMin: 10 });
+  pendingFocusSetupSel = `[data-set="${set.id}"] .plan-row[data-act="${item.id}"] .plan-name`;
   refreshAfterConfigChange({ structural: true });
 }
 
@@ -6477,7 +7051,7 @@ function findOrCreateGist() {
       body: JSON.stringify({
         description: GIST_MARKER,
         public: false,
-        files: { [GIST_FILENAME]: { content: JSON.stringify({ version: 2, config, history: historyLog }, null, 2) } },
+        files: { [GIST_FILENAME]: { content: JSON.stringify({ version: 2, config, prefs: syncablePrefsPayload(), history: historyLog }, null, 2) } },
       }),
     });
     sync.gistId = created.id;
@@ -6539,16 +7113,21 @@ async function pullFromGist({ force = false, promptOnConflict = false, silent = 
     }
   }
 
+  let updatedPrefs = false;
+  if (updatedConfig && remote.prefs && typeof remote.prefs === 'object') {
+    updatedPrefs = applyImportedPrefs(remote.prefs);
+  }
+
   const updatedHistory = mergeHistory(remote.history);
   sync.lastSyncAt = Date.now();
   saveSync();
 
-  if (updatedConfig || updatedHistory) {
+  if (updatedConfig || updatedHistory || updatedPrefs) {
     if (!$('#settings-overlay').classList.contains('hidden')) renderSettings();
     renderChips();
     renderStage();
     if (!$('#history-overlay').classList.contains('hidden')) renderHistory();
-    if (updatedConfig && !silent) showToast('☁ Loaded latest classes & plans from Gist');
+    if (updatedConfig && !silent) showToast('☁ Loaded latest classes & settings from Gist');
   }
   updateSyncIndicators();
   return { updatedConfig, updatedHistory };
@@ -6564,7 +7143,7 @@ async function pushToGist({ keepalive = false, notify = false } = {}) {
   hasPendingPush = false;
 
   const id = await findOrCreateGist();
-  const content = JSON.stringify({ version: 2, config, history: historyLog }, null, 2);
+  const content = JSON.stringify({ version: 2, config, prefs: syncablePrefsPayload(), history: historyLog }, null, 2);
   await ghFetch(`/gists/${id}`, {
     method: 'PATCH',
     keepalive,
@@ -6699,12 +7278,16 @@ async function connectSync() {
   }
 }
 
-function disconnectSync() {
+function disconnectSync(e) {
+  if (e) e.stopPropagation();
+  const btn = $('#btn-sync-disconnect');
+  if (btn && !confirmSetupTwoTap('sync-disconnect', btn, 'Disconnect?')) return;
   clearTimeout(pushTimer);
   hasPendingPush = false;
   sync = { token: '', gistId: '', lastSyncAt: null };
   saveSync();
   setSyncStatus('idle');
+  showToast('Disconnected from GitHub Gist');
 }
 
 async function manualSyncNow() {
@@ -6786,6 +7369,11 @@ function renderSyncPanel() {
       </div>
     `;
     $('#btn-sync-connect').addEventListener('click', connectSync);
+    ['#sync-gist-url', '#sync-token'].forEach((sel) => {
+      $(sel)?.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); connectSync(); }
+      });
+    });
   } else {
     const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     const isReadOnly = !sync.token;
@@ -6825,6 +7413,9 @@ function renderSyncPanel() {
     $('#btn-sync-push')?.addEventListener('click', forcePushNow);
     $('#btn-sync-disconnect').addEventListener('click', disconnectSync);
     $('#btn-sync-connect')?.addEventListener('click', connectSync);
+    $('#sync-token')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); connectSync(); }
+    });
     $('#btn-copy-gist-url')?.addEventListener('click', () => {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(gistUrl).then(() => showToast('Copied Gist URL')).catch(() => showToast(gistUrl));
@@ -7109,7 +7700,7 @@ function renderHistory() {
             <div class="hist-date">${dateLabel} · ${rangeLabel}</div>
           </div>
           <div class="hist-drift ${driftClass}">${driftLabel}</div>
-          <button class="icon-btn" data-action="del-history" title="Delete this record">✕</button>
+          <button class="icon-btn del" data-action="del-history" title="Delete this record">${ICO.x}</button>
         </div>
         <div class="hist-acts">${acts}</div>
       </div>`;
@@ -7126,8 +7717,8 @@ function qtRemainingMs(now = Date.now()) {
 
 function openQuickTimer() {
   qt.open = true;
-  renderQuickTimer();
   $('#quick-timer-overlay')?.classList.remove('hidden');
+  renderQuickTimer();
 }
 
 function closeQuickTimer() {
@@ -7166,13 +7757,19 @@ function qtTogglePause() {
 
 function qtAddMs(ms) {
   const cur = qtRemainingMs();
-  const delta = cur + ms < 0 ? -cur : ms;
-  qt.remainingMs += delta;
-  if (delta > 0) {
-    qt.totalMs = Math.max(qt.totalMs, qtRemainingMs());
-    qt.beeped = false;
-    qt.warned = false;
-    dismissActiveAlert('qt');
+  if (ms < 0) {
+    if (cur <= 0) return;
+    qt.remainingMs += Math.max(ms, -cur);
+  } else {
+    qt.remainingMs += ms;
+    const nextRem = qtRemainingMs();
+    if (nextRem > 0) {
+      qt.totalMs = Math.max(qt.totalMs, nextRem);
+      qt.beeped = false;
+      const warnMs = qt.totalMs >= 120000 ? 30000 : Math.min(15000, qt.totalMs * 0.2);
+      if (nextRem > warnMs) qt.warned = false;
+      dismissActiveAlert('qt');
+    }
   }
   updateQuickTimerDynamic();
 }
@@ -7231,10 +7828,16 @@ function updateQuickTimerDynamic() {
   const warnMs = qt.totalMs >= 120000 ? 30000 : Math.min(15000, qt.totalMs * 0.2);
   const warning = qt.running && !overdue && rem <= warnMs;
 
+  if (qt.running && warning && !qt.warned) {
+    qt.warned = true;
+    if (prefs.warnChime) warnChime();
+    triggerVisualFlash('warn', false, qt.open ? $('#quick-timer-overlay .qt-panel') : null);
+  }
+
   if (qt.running && overdue && !qt.beeped) {
     qt.beeped = true;
     chime({ label: `${qt.label || 'Quick Timer'} · Time's up`, source: 'qt', flash: false });
-    triggerVisualFlash('over', false);
+    triggerVisualFlash('over', false, qt.open ? $('#quick-timer-overlay .qt-panel') : null);
   }
 
   const topBtn = $('#btn-quick-timer');
@@ -7268,24 +7871,27 @@ function updateQuickTimerDynamic() {
   }
 }
 
-function deleteHistoryEntry(id) {
-  if (!confirm('Delete this history record?')) return;
+function deleteHistoryEntry(id, btn = null, e = null) {
+  if (e) e.stopPropagation();
+  if (btn && !confirmSetupTwoTap(`del-history:${id}`, btn, 'Delete?')) return;
   historyLog = historyLog.filter((h) => h.id !== id);
   saveHistory();
   scheduleSyncPush(500);
   renderHistory();
+  showToast('Deleted history record');
 }
 
 /* ================= Import / Export / Reset ================= */
 
 function exportData() {
-  const payload = { version: 2, config, history: historyLog };
+  const payload = { version: 2, config, prefs: syncablePrefsPayload(), history: historyLog };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'class-timer-data.json';
   a.click();
   URL.revokeObjectURL(a.href);
+  showToast('Exported backup JSON');
 }
 
 function importData(file) {
@@ -7293,7 +7899,7 @@ function importData(file) {
   reader.onload = () => {
     try {
       const data = JSON.parse(reader.result);
-      // Supports both Gist full-backup shape ({ version, config, history })
+      // Supports both Gist full-backup shape ({ version, config, prefs, history })
       // and legacy config-only export ({ activitySets, classes }).
       const rawCfg = data.config && typeof data.config === 'object' ? data.config : data;
       if (!Array.isArray(rawCfg.classes) && !Array.isArray(rawCfg.activitySets)) {
@@ -7304,15 +7910,21 @@ function importData(file) {
         if (!okClasses) throw new Error('bad class start time');
       }
       config = migrateConfig(rawCfg);
+      if (data.prefs && typeof data.prefs === 'object') applyImportedPrefs(data.prefs);
       if (Array.isArray(data.history)) mergeHistory(data.history);
+      beeped.clear();
+      dismissActiveAlert(null, { stopAudio: true });
+      stopVoiceListening();
       markConfigChanged();
       runtime = { date: todayKey(), selected: null, byClass: {} };
       saveRuntime();
       renderSettings();
       renderChips();
       renderStage();
+      broadcastDisplayState(true);
+      showToast('Imported backup');
     } catch {
-      alert('That file is not a valid Class Timer export or Gist backup.');
+      showToast('That file is not a valid Class Timer export or Gist backup.', true);
     }
   };
   reader.readAsText(file);
@@ -7323,15 +7935,43 @@ function resetAllData(e) {
   const btn = $('#btn-reset-data');
   if (btn && !confirmSetupTwoTap('reset-all', btn, 'Confirm Reset?')) return;
   config = defaultConfig();
+  prefs = defaultPrefs();
+  historyLog = [];
   runtime = { date: todayKey(), selected: null, byClass: {} };
   beeped.clear();
+  dismissActiveAlert(null, { stopAudio: true });
   stopVoiceListening();
-  markConfigChanged();
+  plannerUndoStack.length = 0;
+  plannerOpen = false;
+  plannerSubpanel = null;
+  plannerDateKey = 'default';
+  expandedTemplateIds.clear();
+  qt.running = false;
+  qt.startedAt = null;
+  qt.totalMs = 5 * 60000;
+  qt.remainingMs = qt.totalMs;
+  qt.label = 'Quick Timer';
+  qt.warned = false;
+  qt.beeped = false;
+  saveConfig();
+  savePrefs();
+  saveHistory();
   saveRuntime();
+  applyTheme();
+  applyDisplayPrefs();
+  updateSoundButton();
+  syncDisplayTogglesFromPrefs();
+  document.body.classList.toggle('dim-fs', Boolean(prefs.dimFs));
+  if (prefs.keepAwake) ensureWakeLock();
+  else releaseWakeLock();
+  renderTimerFontPicker();
+  renderBarStylePicker();
+  renderSoundSettings();
   renderSettings();
   renderChips();
   renderStage();
-  showToast('Reset all classes and settings to defaults');
+  broadcastDisplayState(true);
+  showToast('Reset local classes, history, and settings to defaults');
 }
 
 /* ================= Bar Styles, Daily Random & Shader Engine ================= */
@@ -7480,11 +8120,140 @@ function barStyleLabel(id) {
   return (BAR_STYLE_OPTIONS.find((o) => o.id === id) || {}).name || id;
 }
 
+const TIMER_FONT_OPTIONS = [
+  {
+    id: 'orbitron',
+    name: 'Orbitron',
+    sub: 'Wide spacecraft',
+    family: '"Orbitron", system-ui, sans-serif',
+    uiFont: '"Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    weight: 800,
+    scale: 0.84,
+    digitW: '0.86em',
+    track: '0.01em',
+    features: '"tnum" 1',
+  },
+  {
+    id: 'tektur',
+    name: 'Tektur',
+    sub: 'Squared tech',
+    family: '"Tektur", system-ui, sans-serif',
+    uiFont: '"Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    weight: 800,
+    scale: 0.94,
+    digitW: '0.72em',
+    track: '0em',
+    features: '"tnum" 1, "zero" 1',
+  },
+  {
+    id: 'michroma',
+    name: 'Michroma',
+    sub: 'Eurostile wide',
+    family: '"Michroma", system-ui, sans-serif',
+    uiFont: '"Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    weight: 400,
+    scale: 0.76,
+    digitW: '0.94em',
+    track: '0.02em',
+    features: '"tnum" 1',
+  },
+  {
+    id: 'oxanium',
+    name: 'Oxanium',
+    sub: 'Squared HUD',
+    family: '"Oxanium", system-ui, sans-serif',
+    uiFont: '"Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    weight: 800,
+    scale: 0.96,
+    digitW: '0.68em',
+    track: '-0.01em',
+    features: '"tnum" 1',
+  },
+  {
+    id: 'chakra',
+    name: 'Chakra Petch',
+    sub: 'Industrial cyber',
+    family: '"Chakra Petch", system-ui, sans-serif',
+    uiFont: '"Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    weight: 700,
+    scale: 0.94,
+    digitW: '0.68em',
+    track: '-0.01em',
+    features: '"tnum" 1',
+  },
+  {
+    id: 'audiowide',
+    name: 'Audiowide',
+    sub: 'Slashed zero · Wide',
+    family: '"Audiowide", system-ui, sans-serif',
+    uiFont: '"Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    weight: 400,
+    scale: 0.84,
+    digitW: '0.84em',
+    track: '0.01em',
+    features: '"tnum" 1',
+  },
+  {
+    id: 'system',
+    name: 'Classic Sans',
+    sub: 'System default',
+    family: 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+    uiFont: 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+    weight: 800,
+    scale: 1,
+    digitW: '0.65em',
+    track: '-0.03em',
+    features: '"tnum" 1',
+    hiddenInGrid: true,
+  },
+];
+
+function resolvedTimerFont() {
+  return TIMER_FONT_OPTIONS.find((f) => f.id === prefs.timerFont) || TIMER_FONT_OPTIONS[0];
+}
+
+function applyTimerFontVars(font) {
+  const s = document.documentElement.style;
+  s.setProperty('--clock-font', font.family);
+  s.setProperty('--ui-font', font.uiFont);
+  s.setProperty('--clock-weight', String(font.weight));
+  s.setProperty('--clock-sub-weight', String(font.weight <= 400 ? 400 : 600));
+  s.setProperty('--clock-scale', String(font.scale));
+  s.setProperty('--digit-w', font.digitW);
+  s.setProperty('--clock-track', font.track);
+  s.setProperty('--clock-features', font.features);
+  document.body.dataset.timerFont = font.id;
+  requestAnimationFrame(() => {
+    positionSegTimes();
+    declutterSegTimes();
+    layoutSegLabels(true);
+  });
+}
+
+function renderTimerFontPicker() {
+  const el = $('#timer-font-picker');
+  const cur = resolvedTimerFont().id;
+  if (el) {
+    el.innerHTML = TIMER_FONT_OPTIONS.filter((f) => !f.hiddenInGrid).map((f) => `
+      <button type="button" class="font-opt ${cur === f.id ? 'active' : ''}" data-timer-font="${f.id}" role="radio" aria-checked="${cur === f.id}">
+        <span class="font-preview" style="font-family:${esc(f.family)};font-weight:${f.weight};font-feature-settings:${esc(f.features)}">09:58<span class="font-preview-sec">41</span></span>
+        <span class="font-opt-name">${esc(f.name)}</span>
+        <span class="font-opt-sub">${esc(f.sub)}</span>
+      </button>`).join('');
+  }
+  const sysBtn = $('#btn-font-system');
+  if (sysBtn) {
+    sysBtn.classList.toggle('active', cur === 'system');
+    sysBtn.setAttribute('aria-pressed', cur === 'system' ? 'true' : 'false');
+  }
+}
+
 function applyDisplayPrefs() {
   const eff = resolvedBarStyle();
   document.body.dataset.barStyle = eff;
   document.body.dataset.barSpeed = resolvedBarSpeed().id;
   applyBarPaletteVars(resolvedBarPalette());
+  applyTimerFontVars(resolvedTimerFont());
   document.body.classList.toggle('bar-is-shader', SHADER_BAR_STYLES.has(eff));
   document.body.classList.toggle('no-aura', prefs.phaseAura === false);
   document.body.classList.toggle('no-color-arc', prefs.colorArc === false);
@@ -7980,7 +8749,7 @@ function updateSoundButton() {
 
 function toggleSoundMute({ toast = false } = {}) {
   prefs.sound = !prefs.sound;
-  savePrefs();
+  savePrefs({ sync: true });
   updateSoundButton();
   if (prefs.sound) {
     playNotificationCue('end');
@@ -8010,6 +8779,21 @@ function toggleStartOrPause() {
   else togglePause();
 }
 
+function togglePlannerDrawer() {
+  const session = currentSession();
+  if (!session) return;
+  plannerOpen = !plannerOpen;
+  if (plannerOpen && session.kind === 'class') {
+    const activeDk = activeDateKeyFor(session.data);
+    plannerDateKey = (session.data.datedPlans && session.data.datedPlans[activeDk]) ? activeDk : 'default';
+  }
+  if (!plannerOpen) {
+    plannerSubpanel = null;
+    flushPendingSync(false);
+  }
+  renderStage();
+}
+
 function switchToSessionById(sessionId) {
   if (!sessionId || runtime.selected === sessionId) return;
   stopVoiceListening();
@@ -8019,6 +8803,13 @@ function switchToSessionById(sessionId) {
   expandedGroupNotes.clear();
   selectedApplyTargets.clear();
   runtime.selected = sessionId;
+  const nextSess = findSession(sessionId);
+  if (nextSess && nextSess.kind === 'class') {
+    const activeDk = activeDateKeyFor(nextSess.data);
+    plannerDateKey = (nextSess.data.datedPlans && nextSess.data.datedPlans[activeDk]) ? activeDk : 'default';
+  } else {
+    plannerDateKey = 'default';
+  }
   saveRuntime();
   renderChips();
   renderStage();
@@ -8034,7 +8825,7 @@ function applyTheme() {
 
 function setTheme(theme) {
   prefs.theme = theme;
-  savePrefs();
+  savePrefs({ sync: true });
   applyTheme();
   broadcastDisplayState(true);
 }
@@ -8053,6 +8844,13 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') ensureBarShaderLoop();
   });
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      positionSegTimes();
+      declutterSegTimes();
+      layoutSegLabels(true);
+    });
+  }
   let segResizeRaf = 0;
   window.addEventListener('resize', () => {
     cancelAnimationFrame(segResizeRaf);
@@ -8072,9 +8870,18 @@ function init() {
   if (IS_DISPLAY) {
     document.body.classList.add('display-mode');
     document.title = 'Class Timer · Display';
+    document.addEventListener('fullscreenchange', () => {
+      document.body.classList.toggle('fs', Boolean(document.fullscreenElement));
+      lastSegLayoutSig = '';
+      requestAnimationFrame(() => {
+        positionSegTimes();
+        declutterSegTimes();
+        layoutSegLabels(true);
+      });
+    });
     if (displayChannel) {
       displayChannel.onmessage = (e) => {
-        if (e.data && e.data.type === 'state') renderDisplayMirror(e.data);
+        if (e.data && (e.data.type === 'state' || e.data.type === 'clock')) renderDisplayMirror(e.data);
         else if (e.data && e.data.type === 'flash') triggerVisualFlash(e.data.kind, false);
       };
       displayChannel.postMessage({ type: 'hello' });
@@ -8136,6 +8943,7 @@ function init() {
     const adjBtn = e.target.closest('[data-qt-adj]');
     if (adjBtn) {
       qtAddMs(Number(adjBtn.dataset.qtAdj));
+      adjBtn.blur();
       return;
     }
     const actBtn = e.target.closest('[data-qt-action]');
@@ -8177,6 +8985,11 @@ function init() {
   });
   $('#panel-body').addEventListener('click', handleSettingsClick);
   $('#panel-body').addEventListener('change', handleSettingsChange);
+  $('#panel-body').addEventListener('input', handleSettingsInput);
+  $('#panel-body').addEventListener('keydown', handleSettingsKeydown);
+  $('#panel-body').addEventListener('mousedown', (e) => {
+    if (e.target.closest('.plan-suggest-chip')) e.preventDefault();
+  });
 
   $('#btn-history').addEventListener('click', openHistory);
   $('#btn-close-history').addEventListener('click', closeHistory);
@@ -8196,7 +9009,7 @@ function init() {
     }
     const btn = e.target.closest('[data-action="del-history"]');
     if (!btn) return;
-    deleteHistoryEntry(btn.closest('[data-hist]').dataset.hist);
+    deleteHistoryEntry(btn.closest('[data-hist]').dataset.hist, btn, e);
   });
   $('#history-body').addEventListener('change', (e) => {
     if (e.target.id === 'hist-class-filter') {
@@ -8206,18 +9019,22 @@ function init() {
   });
 
   $('#btn-add-set').addEventListener('click', () => {
-    const newSet = { id: uid(), name: 'New template', activities: [{ id: uid(), name: 'New activity', min: 10, fill: false }] };
+    const newSet = { id: uid(), name: 'New template', activities: [{ id: uid(), name: '', min: 10, fill: true }] };
     config.activitySets.push(newSet);
     expandedTemplateIds.add(newSet.id);
+    pendingFocusSetupSel = `[data-set="${newSet.id}"] [data-field="set-name"]`;
     refreshAfterConfigChange({ structural: true });
   });
   $('#btn-add-class').addEventListener('click', () => {
-    config.classes.push({ id: uid(), name: 'New class', start: '09:00', durationMin: 60, setId: '', plan: defaultClassPlan() });
+    const newCls = { id: uid(), name: 'New class', start: '09:00', durationMin: 60, setId: '', plan: defaultClassPlan() };
+    config.classes.push(newCls);
+    pendingFocusSetupSel = `[data-class="${newCls.id}"] [data-field="cls-name"]`;
     refreshAfterConfigChange({ structural: true });
   });
   $('#btn-add-conference').addEventListener('click', () => {
     const conf = defaultConference(`Senior Conference ${config.conferences.length + 1}`);
     config.conferences.push(conf);
+    pendingFocusSetupSel = `[data-conf="${conf.id}"] [data-field="sconf-name"]`;
     refreshAfterConfigChange({ structural: true });
   });
 
@@ -8257,20 +9074,38 @@ function init() {
   const optDim = $('#opt-dim-fs');
   const optWarn = $('#opt-warn-chime');
   const optFlash = $('#opt-visual-flash');
+  const optRoll = $('#opt-roll-digits');
   const optAura = $('#opt-phase-aura');
   const optColorArc = $('#opt-color-arc');
-  optAwake.checked = prefs.keepAwake;
-  optDim.checked = prefs.dimFs;
-  optWarn.checked = prefs.warnChime;
-  if (optFlash) optFlash.checked = prefs.visualFlash !== false;
-  if (optAura) optAura.checked = prefs.phaseAura !== false;
-  if (optColorArc) optColorArc.checked = prefs.colorArc !== false;
+  syncDisplayTogglesFromPrefs();
+
+  const selectTimerFont = (fontId) => {
+    if (!fontId) return;
+    prefs.timerFont = fontId;
+    savePrefs({ sync: true });
+    applyDisplayPrefs();
+    renderTimerFontPicker();
+    broadcastDisplayState(true);
+    showToast(`Timer font: ${resolvedTimerFont().name}`);
+  };
+
+  $('#timer-font-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-timer-font]');
+    if (btn) selectTimerFont(btn.dataset.timerFont);
+  });
+  $('#btn-font-system')?.addEventListener('click', () => selectTimerFont('system'));
+
+  optRoll?.addEventListener('change', () => {
+    prefs.rollDigits = optRoll.checked;
+    savePrefs({ sync: true });
+    broadcastDisplayState(true);
+  });
 
   $('#bar-style-picker')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-bar-opt]');
     if (!btn) return;
     prefs.barStyle = btn.dataset.barOpt;
-    savePrefs();
+    savePrefs({ sync: true });
     applyDisplayPrefs();
     renderBarStylePicker();
     broadcastDisplayState(true);
@@ -8284,7 +9119,7 @@ function init() {
     const btn = e.target.closest('[data-bar-speed]');
     if (!btn) return;
     prefs.barSpeed = btn.dataset.barSpeed;
-    savePrefs();
+    savePrefs({ sync: true });
     applyDisplayPrefs();
     renderBarSpeedPicker();
     broadcastDisplayState(true);
@@ -8295,7 +9130,7 @@ function init() {
     const btn = e.target.closest('[data-bar-palette]');
     if (!btn) return;
     prefs.barPalette = btn.dataset.barPalette;
-    savePrefs();
+    savePrefs({ sync: true });
     applyDisplayPrefs();
     renderBarPalettePicker();
     broadcastDisplayState(true);
@@ -8306,7 +9141,7 @@ function init() {
     const btn = e.target.closest('[data-sound-type]');
     if (!btn) return;
     prefs.soundType = btn.dataset.soundType;
-    savePrefs();
+    savePrefs({ sync: true });
     dismissActiveAlert('test');
     renderSoundSettings();
     const snd = resolvedSoundOption();
@@ -8331,7 +9166,7 @@ function init() {
   volRange?.addEventListener('change', () => {
     const pct = Math.max(10, Math.min(100, Number(volRange.value) || 75));
     prefs.soundVolume = pct / 100;
-    savePrefs();
+    savePrefs({ sync: true });
     if (prefs.sound && !activeAlert) {
       stopPlayingCues();
       playNotificationCue('end');
@@ -8342,7 +9177,7 @@ function init() {
     const btn = e.target.closest('[data-sound-repeat]');
     if (!btn) return;
     prefs.soundRepeat = btn.dataset.soundRepeat;
-    savePrefs();
+    savePrefs({ sync: true });
     dismissActiveAlert('test');
     renderSoundSettings();
     showToast(`Time-up repeat: ${resolvedSoundRepeat().label}`);
@@ -8367,37 +9202,40 @@ function init() {
 
   optAura?.addEventListener('change', () => {
     prefs.phaseAura = optAura.checked;
-    savePrefs();
+    savePrefs({ sync: true });
     applyDisplayPrefs();
     broadcastDisplayState(true);
   });
   optColorArc?.addEventListener('change', () => {
     prefs.colorArc = optColorArc.checked;
-    savePrefs();
+    savePrefs({ sync: true });
     applyDisplayPrefs();
     broadcastDisplayState(true);
   });
 
   optAwake.addEventListener('change', () => {
     prefs.keepAwake = optAwake.checked;
-    savePrefs();
+    savePrefs({ sync: true });
     if (prefs.keepAwake) ensureWakeLock();
     else releaseWakeLock();
+    broadcastDisplayState(true);
   });
   optDim.addEventListener('change', () => {
     prefs.dimFs = optDim.checked;
-    savePrefs();
+    savePrefs({ sync: true });
     document.body.classList.toggle('dim-fs', prefs.dimFs);
+    broadcastDisplayState(true);
   });
   optWarn.addEventListener('change', () => {
     prefs.warnChime = optWarn.checked;
-    savePrefs();
+    savePrefs({ sync: true });
     if (prefs.warnChime) warnChime();
   });
   optFlash?.addEventListener('change', () => {
     prefs.visualFlash = optFlash.checked;
-    savePrefs();
+    savePrefs({ sync: true });
     if (prefs.visualFlash) triggerVisualFlash('warn');
+    broadcastDisplayState(true);
   });
 
   $('#class-chips').addEventListener('click', (e) => {
@@ -8421,7 +9259,12 @@ function init() {
       return;
     }
     if (!$('#settings-overlay').classList.contains('hidden')) {
-      if (e.key === 'Escape') closeSettings();
+      if (e.key === 'Escape') {
+        closeSettings();
+      } else if (!e.target.closest('input, select, textarea') && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && settingsTab === 'templates' && plannerUndoStack.length && plannerUndoStack[plannerUndoStack.length - 1].kind === 'template') {
+        e.preventDefault();
+        performPlannerUndo();
+      }
       return;
     }
     if (!$('#history-overlay').classList.contains('hidden')) {
@@ -8436,15 +9279,35 @@ function init() {
         if (e.key === 'q' || e.key === 'Q') {
           e.preventDefault();
           closeQuickTimer();
-        } else if (e.key === ' ' && !e.target.closest('button')) {
+        } else if ((e.key === ' ' && !e.target.closest('button')) || e.key === 'p' || e.key === 'P' || e.key === 'Pause') {
           e.preventDefault();
           qtTogglePause();
+        } else if (e.code === 'Equal' || e.code === 'NumpadAdd') {
+          e.preventDefault();
+          qtAddMs((e.shiftKey ? 5 : 1) * 60000);
+        } else if (e.code === 'Minus' || e.code === 'NumpadSubtract') {
+          e.preventDefault();
+          qtAddMs((e.shiftKey ? -5 : -1) * 60000);
+        } else if (e.key === 'm' || e.key === 'M') {
+          e.preventDefault();
+          toggleSoundMute({ toast: true });
+        } else if (e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          setTheme(prefs.theme === 'light' ? 'dark' : 'light');
+        } else if (e.key === 'f' || e.key === 'F') {
+          e.preventDefault();
+          toggleFullscreen();
+        } else if (e.key === '?') {
+          e.preventDefault();
+          openShortcuts();
         }
       }
       return;
     }
     if (e.target.closest('input, select, textarea')) return;
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && plannerOpen && plannerUndoStack.length) {
+    const toastEl = $('#sync-toast');
+    const undoToastOpen = Boolean(toastEl && !toastEl.classList.contains('hidden') && toastEl.classList.contains('has-action'));
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && (plannerOpen || undoToastOpen) && plannerUndoStack.length) {
       e.preventDefault();
       performPlannerUndo();
       return;
@@ -8491,12 +9354,7 @@ function init() {
         exitDatePreview();
         return;
       }
-      plannerOpen = !plannerOpen;
-      if (!plannerOpen) {
-        plannerSubpanel = null;
-        flushPendingSync(false);
-      }
-      renderStage();
+      togglePlannerDrawer();
     } else if (k === 'q' || k === 'Q') {
       e.preventDefault();
       if (qt.open) closeQuickTimer();
@@ -8514,7 +9372,10 @@ function init() {
       e.preventDefault();
       toggleSoundMute({ toast: true });
     } else if (k === 'd' || k === 'D') {
-      setTheme(prefs.theme === 'light' ? 'dark' : 'light');
+      e.preventDefault();
+      const nextTheme = prefs.theme === 'light' ? 'dark' : 'light';
+      setTheme(nextTheme);
+      showToast(nextTheme === 'light' ? 'Light theme' : 'Dark theme');
     } else if (!e.shiftKey && !previewMode.active) {
       const digit = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
       if (digit) {
