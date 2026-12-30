@@ -492,6 +492,7 @@ let syncStatus = { state: 'idle', message: '' };
 let plannerOpen = false;
 let plannerDateKey = 'default'; // 'default' | 'YYYY-MM-DD'
 let plannerSubpanel = null; // null | 'quickfill' | 'copy' | 'dates' | 'groups' | 'paste' | 'options'
+let pendingFocusActId = null;
 let plannerQuickFillTab = 'recent'; // 'recent' | 'frequent' | 'templates'
 let plannerCopyScope = 'day'; // 'day' | 'schedule' | 'rules' (for Presentation mode Copy to)
 let expandedGroupNotes = new Set();
@@ -667,6 +668,7 @@ const ICO = {
   arrowUp: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>',
   arrowDown: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
   x: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+  grip: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.5" fill="currentColor" stroke="none"/></svg>',
   plus: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   minus: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>',
   link: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
@@ -764,7 +766,7 @@ function planToSlots(plan) {
   return plan.activities.map((a) => ({
     kind: 'activity',
     id: a.id,
-    name: a.name,
+    name: (a.name || '').trim() || 'Activity',
     min: a.min,
     fill: !!a.fill,
   }));
@@ -2513,15 +2515,33 @@ function renderQuickPlannerHTML(session) {
         </div>`;
     }
 
+    const renderInsertGap = (idx) => {
+      const total = plan.activities.length;
+      const title = idx === 0
+        ? 'Insert activity at top'
+        : (idx === total ? 'Add activity at end' : 'Insert activity here');
+      const pill = idx === 0 ? 'Insert at top' : (idx === total ? 'Add at end' : 'Insert');
+      return `
+        <div class="plan-insert-gap" data-gap="${idx}">
+          <button type="button" class="plan-insert-btn" data-paction="insert-act" data-insert-at="${idx}" title="${title}" aria-label="${title}">
+            <span class="plan-insert-line"></span>
+            <span class="plan-insert-pill">${ICO.plus}<span>${pill}</span></span>
+            <span class="plan-insert-line"></span>
+          </button>
+        </div>`;
+    };
+
     modeBody = `
-      <div class="plan-rows">
+      <div class="plan-rows plan-rows-editable">
+        ${renderInsertGap(0)}
         ${plan.activities.map((a, i) => `
           <div class="plan-row" data-act="${a.id}">
+            <button type="button" class="plan-drag-handle" title="Drag to reorder" aria-label="Drag to reorder">${ICO.grip}</button>
             <span class="plan-tone-dot" data-tone="${i % 4}" aria-hidden="true"></span>
-            <input class="in plan-name" data-pfield="act-name" value="${esc(a.name)}" placeholder="Activity name">
+            <input class="in plan-name" data-pfield="act-name" value="${esc(a.name)}" placeholder="Activity name" title="Press Enter to insert an activity below">
             ${a.fill
               ? `<button class="btn xs btn-fill active" data-paction="toggle-fill" title="Fills remaining class time — click to switch back to fixed minutes">★ Rest · ${Math.round((resolvedDurs[i] || 0) / 60000)}m</button>`
-              : `<span class="plan-min-wrap"><input class="in plan-min" data-pfield="act-min" type="number" min="1" value="${a.min}"><span class="unit">m</span></span>
+              : `<span class="plan-min-wrap"><input class="in plan-min" data-pfield="act-min" type="number" min="1" value="${a.min}" title="Press Enter to insert an activity below"><span class="unit">m</span></span>
                  <button class="btn xs btn-fill ghost" data-paction="toggle-fill" title="Automatically fill the rest of class time">Rest</button>`
             }
             <div class="row-btn-group">
@@ -2529,7 +2549,8 @@ function renderQuickPlannerHTML(session) {
               <button class="icon-btn" data-paction="act-down" ${i === plan.activities.length - 1 ? 'disabled' : ''} title="Move down">${ICO.arrowDown}</button>
               <button class="icon-btn del" data-paction="del-act" ${plan.activities.length <= 1 ? 'disabled' : ''} title="Remove">${ICO.x}</button>
             </div>
-          </div>`).join('')}
+          </div>
+          ${renderInsertGap(i + 1)}`).join('')}
       </div>
 
       <div class="planner-bar">
@@ -3317,6 +3338,9 @@ function renderStage() {
   if (plannerEl) {
     plannerEl.addEventListener('click', handlePlannerClick);
     plannerEl.addEventListener('change', handlePlannerChange);
+    plannerEl.addEventListener('input', handlePlannerInput);
+    plannerEl.addEventListener('keydown', handlePlannerKeydown);
+    bindPlanRowDrag(plannerEl);
     const synInput = $('#quick-syntax-input');
     if (synInput) {
       synInput.addEventListener('keydown', (e) => {
@@ -3325,6 +3349,15 @@ function renderStage() {
           applyQuickSyntax(synInput.value);
         }
       });
+    }
+    if (pendingFocusActId) {
+      const focusId = pendingFocusActId;
+      pendingFocusActId = null;
+      const nameIn = plannerEl.querySelector(`.plan-row[data-act="${focusId}"] .plan-name`);
+      if (nameIn) {
+        nameIn.focus();
+        nameIn.select();
+      }
     }
   }
 
@@ -3660,11 +3693,18 @@ function handlePlannerClick(e) {
     const tpl = config.activitySets.find((s) => s.id === btn.dataset.tid);
     if (!tpl) return;
     plan.activities = tpl.activities.map((a) => ({ id: uid(), name: a.name, min: a.min, fill: !!a.fill }));
+  } else if (action === 'insert-act') {
+    const rawIdx = Number(btn.dataset.insertAt);
+    const insertAt = Number.isFinite(rawIdx)
+      ? Math.max(0, Math.min(plan.activities.length, rawIdx))
+      : plan.activities.length;
+    const item = { id: uid(), name: '', min: 10, fill: false };
+    plan.activities.splice(insertAt, 0, item);
+    pendingFocusActId = item.id;
   } else if (action === 'add-act') {
-    const item = { id: uid(), name: 'New activity', min: 10, fill: false };
-    const fillIdx = plan.activities.findIndex((a) => a.fill);
-    if (fillIdx >= 0) plan.activities.splice(fillIdx, 0, item);
-    else plan.activities.push(item);
+    const item = { id: uid(), name: '', min: 10, fill: false };
+    plan.activities.push(item);
+    pendingFocusActId = item.id;
   } else if (action === 'del-act' && actId && plan.activities.length > 1) {
     plan.activities = plan.activities.filter((a) => a.id !== actId);
   } else if (action === 'toggle-fill' && actId) {
@@ -3855,6 +3895,166 @@ function handlePlannerClick(e) {
   refreshAfterConfigChange();
 }
 
+function resolveEditableActivity(cls, actEl, { mutate = true } = {}) {
+  const wasDatedFork = Boolean(
+    mutate && plannerDateKey && plannerDateKey !== 'default' && (!cls.datedPlans || !cls.datedPlans[plannerDateKey])
+  );
+  const plan = getEditablePlan(cls, { mutate });
+  if (!actEl) return { plan, act: null, idx: -1, forked: wasDatedFork };
+  let idx = plan.activities.findIndex((a) => a.id === actEl.dataset.act);
+  if (idx < 0) {
+    const list = actEl.closest('.plan-rows');
+    if (list) {
+      const rows = [...list.querySelectorAll('.plan-row[data-act]')];
+      idx = rows.indexOf(actEl);
+      if (wasDatedFork) {
+        rows.forEach((r, i) => { if (plan.activities[i]) r.dataset.act = plan.activities[i].id; });
+      }
+    }
+  }
+  return { plan, act: idx >= 0 ? plan.activities[idx] : null, idx, forked: wasDatedFork };
+}
+
+function syncActivityNameInStage(cls, act) {
+  if (!cls || !act) return;
+  const plan = getEditablePlan(cls, { mutate: false });
+  const idx = plan.activities.findIndex((a) => a.id === act.id);
+  const displayName = (act.name || '').trim() || 'Activity';
+  if (idx >= 0) {
+    const segLbl = document.querySelector(`#segbar .seg[data-i="${idx}"] .seg-label`);
+    if (segLbl) segLbl.textContent = displayName;
+    const session = currentSession();
+    const rt = session && rtFor(session.id);
+    if (rt && !rt.done && rt.index === idx) {
+      const activeTitle = $('#act-name');
+      if (activeTitle) activeTitle.textContent = displayName;
+    }
+  }
+}
+
+function handlePlannerInput(e) {
+  const input = e.target.closest('[data-pfield="act-name"]');
+  if (!input) return;
+  const session = currentSession();
+  if (!session || session.kind !== 'class') return;
+  const cls = session.data;
+  const { act } = resolveEditableActivity(cls, input.closest('[data-act]'), { mutate: true });
+  if (!act) return;
+  act.name = input.value;
+  markConfigChanged();
+  syncActivityNameInStage(cls, act);
+}
+
+function handlePlannerKeydown(e) {
+  if (e.key !== 'Enter') return;
+  const input = e.target.closest('input[data-pfield="act-name"], input[data-pfield="act-min"]');
+  if (!input) return;
+  const session = currentSession();
+  if (!session || session.kind !== 'class') return;
+  e.preventDefault();
+  const cls = session.data;
+  const { plan, act, idx } = resolveEditableActivity(cls, input.closest('[data-act]'), { mutate: true });
+  if (!act || idx < 0) return;
+
+  if (input.dataset.pfield === 'act-name') {
+    act.name = input.value.trim() || 'Activity';
+  } else if (input.dataset.pfield === 'act-min') {
+    act.min = Math.max(1, Math.round(Number(input.value) || 1));
+  }
+
+  const item = { id: uid(), name: '', min: 10, fill: false };
+  plan.activities.splice(idx + 1, 0, item);
+  pendingFocusActId = item.id;
+  refreshAfterConfigChange();
+}
+
+function bindPlanRowDrag(plannerEl) {
+  const list = plannerEl.querySelector('.plan-rows-editable');
+  if (!list) return;
+
+  list.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('.plan-drag-handle');
+    if (!handle) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const row = handle.closest('.plan-row[data-act]');
+    const rows = [...list.querySelectorAll('.plan-row[data-act]')];
+    if (!row || rows.length < 2) return;
+
+    e.preventDefault();
+    const fromIdx = rows.indexOf(row);
+    const startY = e.clientY;
+    const mids = rows.map((r) => {
+      const b = r.getBoundingClientRect();
+      return b.top + b.height / 2;
+    });
+    const gaps = [...list.querySelectorAll('.plan-insert-gap[data-gap]')];
+
+    let dragging = false;
+    let dropIdx = fromIdx;
+
+    const updateDropIndicator = (clientY) => {
+      let nextDrop = rows.length;
+      for (let i = 0; i < mids.length; i++) {
+        if (clientY < mids[i]) {
+          nextDrop = i;
+          break;
+        }
+      }
+      dropIdx = nextDrop;
+      const isNoOp = dropIdx === fromIdx || dropIdx === fromIdx + 1;
+      gaps.forEach((g) => {
+        const gIdx = Number(g.dataset.gap);
+        g.classList.toggle('is-drop-target', !isNoOp && gIdx === dropIdx);
+      });
+    };
+
+    try { handle.setPointerCapture(e.pointerId); } catch { /* noop */ }
+
+    const onMove = (ev) => {
+      const dy = ev.clientY - startY;
+      if (!dragging && Math.abs(dy) < 4) return;
+      if (!dragging) {
+        dragging = true;
+        list.classList.add('is-reordering');
+        row.classList.add('is-dragging');
+      }
+      row.style.transform = `translateY(${dy}px) scale(1.01)`;
+      updateDropIndicator(ev.clientY);
+    };
+
+    const finish = (commit) => {
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onCancel);
+      try { handle.releasePointerCapture(e.pointerId); } catch { /* noop */ }
+      list.classList.remove('is-reordering');
+      row.classList.remove('is-dragging');
+      row.style.transform = '';
+      gaps.forEach((g) => g.classList.remove('is-drop-target'));
+
+      if (commit && dragging && dropIdx !== fromIdx && dropIdx !== fromIdx + 1) {
+        const session = currentSession();
+        if (session && session.kind === 'class') {
+          const plan = getEditablePlan(session.data, { mutate: true });
+          if (fromIdx >= 0 && fromIdx < plan.activities.length) {
+            const [moved] = plan.activities.splice(fromIdx, 1);
+            const insertAt = dropIdx > fromIdx ? dropIdx - 1 : dropIdx;
+            plan.activities.splice(insertAt, 0, moved);
+            refreshAfterConfigChange();
+          }
+        }
+      }
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onCancel);
+  });
+}
+
 function handlePlannerChange(e) {
   const input = e.target.closest('[data-pfield]');
   if (!input) return;
@@ -3910,15 +4110,22 @@ function handlePlannerChange(e) {
   }
 
   const cls = session.data;
-  const plan = getEditablePlan(cls, { mutate: true });
   const actEl = input.closest('[data-act]');
-  const act = actEl && plan.activities.find((a) => a.id === actEl.dataset.act);
+  const { plan, act } = actEl
+    ? resolveEditableActivity(cls, actEl, { mutate: true })
+    : { plan: getEditablePlan(cls, { mutate: true }), act: null };
   const p = plan.presentations;
   const grpEl = input.closest('[data-grp]');
   const grp = grpEl && p.groups.find((g) => g.id === grpEl.dataset.grp);
 
   let presRuleChanged = false;
-  if (field === 'act-name' && act) act.name = input.value.trim() || 'Activity';
+  if (field === 'act-name' && act) {
+    act.name = input.value.trim() || 'Activity';
+    if (!input.value.trim()) input.value = act.name;
+    markConfigChanged();
+    syncActivityNameInStage(cls, act);
+    return;
+  }
   else if (field === 'act-min' && act) act.min = Math.max(1, Math.round(Number(input.value) || 1));
   else if (field === 'p-ann') { p.announceMin = Math.max(0, Math.min(30, Math.round(Number(input.value) || 0))); }
   else if (field === 'p-count') {
