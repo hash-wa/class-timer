@@ -2129,6 +2129,12 @@ function renderDisplayMirror(msg) {
       </div>
       ${bodyHTML}
     </section>`;
+  lastSegLayoutSig = '';
+  requestAnimationFrame(() => {
+    positionSegTimes();
+    declutterSegTimes();
+    layoutSegLabels(true);
+  });
   ensureBarShaderLoop();
 }
 
@@ -2202,7 +2208,7 @@ function segBarHTML(session, rt) {
     const segs = slots.map((a, i) => {
       const pct = (durs[i] / total) * 100;
       return `
-        <div class="seg" data-i="${i}" data-tone="${i % 4}" style="flex-basis:${pct.toFixed(3)}%">
+        <div class="seg" data-i="${i}" data-tone="${i % 4}" data-tip-name="${esc(a.name)}" title="${esc(a.name)}" style="flex-basis:${pct.toFixed(3)}%">
           <div class="seg-fill" data-i="${i}"></div>
           <canvas class="seg-canvas" aria-hidden="true"></canvas>
           <div class="seg-label">
@@ -2235,6 +2241,8 @@ function segBarHTML(session, rt) {
         ${previewBannerHTML}
         <div class="seg-times">${times}</div>
         <div class="segbar" id="segbar">${segs}${handles}</div>
+        <div class="seg-callouts hidden" id="seg-callouts"></div>
+        <div class="seg-tooltip hidden" id="seg-tooltip" role="tooltip"></div>
       </div>`;
   }
 
@@ -2258,7 +2266,7 @@ function segBarHTML(session, rt) {
     const skipped = !previewing && !!rt.skipped[i];
     if (slot.kind === 'activity') {
       return `
-        <div class="seg ${skipped ? 'skipped' : ''}" data-i="${i}" data-tone="${i % 4}" style="flex-basis:${pct.toFixed(3)}%">
+        <div class="seg ${skipped ? 'skipped' : ''}" data-i="${i}" data-tone="${i % 4}" data-tip-name="${esc(slot.name)}" title="${esc(slot.name)}" style="flex-basis:${pct.toFixed(3)}%">
           <div class="seg-fill" data-i="${i}"></div>
           <canvas class="seg-canvas" aria-hidden="true"></canvas>
           <div class="seg-label">
@@ -2272,7 +2280,7 @@ function segBarHTML(session, rt) {
     const talkPct = (slot.talkMin / cap) * 100;
     const qaPct = (slot.qaMin / cap) * 100;
     return `
-      <div class="seg-compound ${skipped ? 'skipped' : ''}" data-ci="${i}" data-tone="${i % 4}" style="flex-basis:${pct.toFixed(3)}%">
+      <div class="seg-compound ${skipped ? 'skipped' : ''}" data-ci="${i}" data-tone="${i % 4}" data-tip-name="${esc(slot.name)}" style="flex-basis:${pct.toFixed(3)}%">
         <div class="seg-compound-head" title="${esc(slot.name)}">${esc(slot.name)}</div>
         <div class="seg-compound-subs">
           <div class="seg-sub seg-sub-talk" data-i="${i}" data-sub="talk" style="flex-basis:${talkPct.toFixed(2)}%">
@@ -2318,6 +2326,8 @@ function segBarHTML(session, rt) {
       ${previewBannerHTML}
       ${timesHTML}
       <div class="segbar" id="segbar">${segs}${bufferHTML}${presAnnHandleHTML}</div>
+      <div class="seg-callouts hidden" id="seg-callouts"></div>
+      <div class="seg-tooltip hidden" id="seg-tooltip" role="tooltip"></div>
     </div>`;
 }
 
@@ -2637,7 +2647,6 @@ function renderQuickPlannerHTML(session) {
 
       <div class="planner-bar">
         <div class="planner-bar-actions">
-          <button class="btn xs" data-paction="add-act">${ICO.plus}<span>Activity</span></button>
           <button class="btn xs ghost planner-toggle-btn ${plannerSubpanel === 'quickfill' ? 'is-open' : ''}" data-paction="toggle-panel" data-panel="quickfill">
             ${ICO.bolt}<span>Quick Fill</span>
           </button>
@@ -3356,7 +3365,16 @@ function renderStage() {
     restartSession();
   });
   $('#segbar')?.addEventListener('click', handleSegBarClick);
+  $('#seg-callouts')?.addEventListener('click', (e) => {
+    const pill = e.target.closest('.seg-callout-pill[data-i]');
+    if (!pill) return;
+    const s = currentSession();
+    if (!s || isPreviewingPlannerDate(s)) return;
+    jumpToSlot(Number(pill.dataset.i));
+  });
+  lastSegLayoutSig = '';
   bindSegBarDrag();
+  bindSegTooltips();
   $('#btn-start-talk-now')?.addEventListener('click', beginPresentationTalk);
   $('#btn-cancel-grace')?.addEventListener('click', cancelGrace);
   $('#btn-skip-slot')?.addEventListener('click', skipCurrentSlot);
@@ -3931,12 +3949,6 @@ function handlePlannerClick(e) {
     plan.activities.splice(insertAt, 0, item);
     enforceLastFill(plan.activities, { prevRestMin });
     pendingFocusActId = item.id;
-  } else if (action === 'add-act') {
-    const prevRestMin = currentRestMinFor(cls, plan);
-    const item = { id: uid(), name: '', min: smartDefaultActMin(cls, plan), fill: false };
-    plan.activities.push(item);
-    enforceLastFill(plan.activities, { prevRestMin });
-    pendingFocusActId = item.id;
   } else if (action === 'step-act-min' && act && !act.fill) {
     const delta = (Number(btn.dataset.delta) || 0) * (e.shiftKey ? 5 : 1);
     act.min = Math.max(1, Math.min(240, (act.min || 1) + delta));
@@ -4189,8 +4201,14 @@ function syncActivityNameInStage(cls, act) {
   const idx = plan.activities.findIndex((a) => a.id === act.id);
   const displayName = (act.name || '').trim() || 'Activity';
   if (idx >= 0) {
-    const segLbl = document.querySelector(`#segbar .seg[data-i="${idx}"] .seg-label`);
-    if (segLbl) segLbl.textContent = displayName;
+    const seg = document.querySelector(`#segbar .seg[data-i="${idx}"]`);
+    if (seg) {
+      seg.dataset.tipName = displayName;
+      seg.title = displayName;
+      const segName = seg.querySelector('.seg-name');
+      if (segName) segName.textContent = displayName;
+      layoutSegLabels(true);
+    }
     const session = currentSession();
     const rt = session && rtFor(session.id);
     if (rt && !rt.done && rt.index === idx) {
@@ -5151,6 +5169,93 @@ function tick() {
 // Hides interior boundary clock labels whenever an adjacent segment is too
 // narrow for two timestamps to sit side-by-side without overlapping (always
 // preserving the outer start and end times).
+function setSegTimeText(el, ms) {
+  if (!el) return;
+  if (!Number.isFinite(ms)) {
+    if (el.dataset.hm !== '—') {
+      el.dataset.hm = '—';
+      el.textContent = '—';
+    }
+    return;
+  }
+  const d = new Date(ms);
+  const h = String(d.getHours() % 12 || 12);
+  const m = pad(d.getMinutes());
+  const key = `${h}:${m}`;
+  if (el.dataset.hm === key) return;
+  el.dataset.hm = key;
+  if (el.classList.contains('mid')) {
+    el.innerHTML = `<span class="seg-time-h">${h}</span><span class="seg-time-colon">:</span><span class="seg-time-m">${m}</span>`;
+  } else {
+    el.textContent = key;
+  }
+}
+
+function positionSegTimes() {
+  const bar = $('#segbar');
+  if (!bar) return;
+  const barRect = bar.getBoundingClientRect();
+  if (barRect.width <= 0) return;
+
+  const regTimes = [...document.querySelectorAll('#stage .seg-time[data-i]')];
+  if (regTimes.length) {
+    const segs = [...bar.querySelectorAll(':scope > .seg[data-i]')];
+    regTimes.forEach((el) => {
+      const i = Number(el.dataset.i);
+      if (i <= 0) {
+        el.style.left = '0%';
+      } else if (i >= segs.length) {
+        el.style.left = '100%';
+      } else {
+        const lr = segs[i - 1]?.getBoundingClientRect();
+        const rr = segs[i]?.getBoundingClientRect();
+        if (lr && rr && (lr.width > 0 || rr.width > 0)) {
+          const midPx = ((lr.right + rr.left) / 2) - barRect.left;
+          el.style.left = `${midPx.toFixed(1)}px`;
+        }
+      }
+    });
+    return;
+  }
+
+  const presTimes = [...document.querySelectorAll('#stage .seg-time[data-pi]')];
+  if (presTimes.length) {
+    const blocks = [...bar.querySelectorAll(':scope > .seg[data-i], :scope > .seg-compound[data-ci], :scope > #seg-buffer')];
+    presTimes.forEach((el) => {
+      if (el.style.display === 'none') return;
+      const idx = Number(el.dataset.pi);
+      if (idx <= 0) {
+        el.style.left = '0%';
+      } else if (idx >= blocks.length) {
+        el.style.left = '100%';
+      } else {
+        const lr = blocks[idx - 1]?.getBoundingClientRect();
+        const rr = blocks[idx]?.getBoundingClientRect();
+        if (lr && rr && lr.width > 0 && rr.width > 0) {
+          const midPx = ((lr.right + rr.left) / 2) - barRect.left;
+          el.style.left = `${midPx.toFixed(1)}px`;
+        }
+      }
+    });
+  }
+}
+
+function segTimeVisualBounds(el) {
+  const h = el.querySelector('.seg-time-h');
+  const m = el.querySelector('.seg-time-m');
+  if (h && m) {
+    const hr = document.createRange();
+    hr.selectNodeContents(h);
+    const mr = document.createRange();
+    mr.selectNodeContents(m);
+    const hBox = hr.getBoundingClientRect();
+    const mBox = mr.getBoundingClientRect();
+    if (hBox.width > 0 && mBox.width > 0) return { left: hBox.left, right: mBox.right };
+  }
+  const r = el.getBoundingClientRect();
+  return { left: r.left, right: r.right };
+}
+
 function declutterSegTimes() {
   const labels = [...document.querySelectorAll('#stage .seg-time')].filter((el) => el.style.display !== 'none');
   if (labels.length < 3) {
@@ -5158,16 +5263,223 @@ function declutterSegTimes() {
     return;
   }
   labels.forEach((el) => { el.style.visibility = ''; });
-  const endRect = labels[labels.length - 1].getBoundingClientRect();
-  let lastRight = labels[0].getBoundingClientRect().right;
+  const endRect = segTimeVisualBounds(labels[labels.length - 1]);
+  let lastRight = segTimeVisualBounds(labels[0]).right;
   for (let i = 1; i < labels.length - 1; i++) {
-    const r = labels[i].getBoundingClientRect();
+    const r = segTimeVisualBounds(labels[i]);
     if (r.left < lastRight + 6 || r.right + 6 > endRect.left) {
       labels[i].style.visibility = 'hidden';
     } else {
       lastRight = r.right;
     }
   }
+}
+
+let lastSegLayoutSig = '';
+
+function formatSegDurCompact(ms) {
+  const m = Math.round(Math.max(0, ms) / 60000);
+  if (ms > 0 && ms < 60000) return `${Math.max(1, Math.round(ms / 1000))}s`;
+  return `${m}m`;
+}
+
+// Adaptive 3-tier progress bar labels:
+// Tier 1: normal 1-line inside segment
+// Tier 2: compact 2-line wrap inside medium-narrow segments
+// Tier 3: external staggered callout pill + stem below very narrow segments (100% proportional bar)
+function layoutSegLabels(force = false) {
+  const bar = $('#segbar');
+  const calloutsEl = $('#seg-callouts');
+  if (!bar || !calloutsEl) return;
+  const barRect = bar.getBoundingClientRect();
+  if (barRect.width <= 0) return;
+
+  const segs = [...bar.querySelectorAll('.seg[data-i]')].filter(
+    (s) => !s.classList.contains('empty') && s.style.display !== 'none'
+  );
+  if (!segs.length) {
+    calloutsEl.classList.add('hidden');
+    calloutsEl.innerHTML = '';
+    calloutsEl.style.height = '';
+    return;
+  }
+
+  const sig = `${Math.round(barRect.width / 2)}|${segs.map((s) => {
+    const w = Math.round(s.getBoundingClientRect().width);
+    const nm = s.querySelector('.seg-name')?.textContent || '';
+    const st = `${s.classList.contains('current') ? 1 : 0}${s.classList.contains('done') ? 1 : 0}${s.classList.contains('warning') ? 1 : 0}${s.classList.contains('overdue') ? 1 : 0}`;
+    return `${s.dataset.i}:${w}:${nm}:${st}`;
+  }).join(',')}`;
+
+  if (!force && sig === lastSegLayoutSig) {
+    // Fast path: keep live duration text synced inside any existing callout pills
+    calloutsEl.querySelectorAll('.seg-callout-pill[data-i]').forEach((pill) => {
+      const seg = bar.querySelector(`.seg[data-i="${pill.dataset.i}"]`);
+      const durSpan = pill.querySelector('.seg-callout-dur');
+      if (seg && durSpan && seg.dataset.tipDur) durSpan.textContent = seg.dataset.tipDur;
+    });
+    return;
+  }
+  lastSegLayoutSig = sig;
+
+  const narrowItems = [];
+  segs.forEach((seg) => {
+    seg.classList.remove('is-compact', 'is-narrow', 'is-tiny');
+    const nameEl = seg.querySelector('.seg-name');
+    if (!nameEl) return;
+    const rect = seg.getBoundingClientRect();
+    const w = rect.width;
+    if (w <= 0) return;
+
+    // Tier 1: fits cleanly on 1 line
+    if (w >= 48 && nameEl.scrollWidth <= nameEl.clientWidth + 1.5) return;
+
+    // Tier 2: try compact 2-line wrap when segment is wide enough to stay readable
+    if (w >= 58) {
+      seg.classList.add('is-compact');
+      const wrapsCleanly = nameEl.scrollWidth <= nameEl.clientWidth + 2 && nameEl.scrollHeight <= nameEl.clientHeight + 2;
+      if (wrapsCleanly) return;
+      seg.classList.remove('is-compact');
+    }
+
+    // Tier 3: very narrow — suppress clipped inner name and hoist to external callout pill
+    seg.classList.add('is-narrow');
+    if (w < 34) seg.classList.add('is-tiny');
+
+    const stateClasses = ['current', 'done', 'warning', 'overdue']
+      .filter((c) => seg.classList.contains(c))
+      .join(' ');
+    narrowItems.push({
+      idx: seg.dataset.i,
+      tone: seg.dataset.tone || '0',
+      name: (seg.dataset.tipName || nameEl.textContent || '').trim() || 'Activity',
+      dur: seg.dataset.tipDur || (seg.querySelector('.seg-dur')?.textContent || '').trim(),
+      midX: (rect.left + rect.right) / 2 - barRect.left,
+      stateClasses,
+    });
+  });
+
+  if (!narrowItems.length) {
+    calloutsEl.classList.add('hidden');
+    calloutsEl.innerHTML = '';
+    calloutsEl.style.height = '';
+    return;
+  }
+
+  calloutsEl.classList.remove('hidden');
+  calloutsEl.innerHTML = narrowItems.map((it, k) => `
+    <span class="seg-callout-stem" data-k="${k}" data-tone="${esc(it.tone)}" aria-hidden="true"></span>
+    <button type="button" class="seg-callout-pill ${it.stateClasses}" data-k="${k}" data-i="${esc(it.idx)}" data-tone="${esc(it.tone)}">
+      <span class="seg-callout-dot" aria-hidden="true"></span>
+      <span class="seg-callout-name">${esc(it.name)}</span>
+      ${it.dur ? `<span class="seg-callout-dur">${esc(it.dur)}</span>` : ''}
+    </button>
+  `).join('');
+
+  const stemGap = 8;
+  const rowGap = 5;
+  const rowRights = [];
+  let maxPillH = 26;
+
+  narrowItems.forEach((it, k) => {
+    const pill = calloutsEl.querySelector(`.seg-callout-pill[data-k="${k}"]`);
+    const stem = calloutsEl.querySelector(`.seg-callout-stem[data-k="${k}"]`);
+    if (!pill || !stem) return;
+    const pw = Math.min(pill.offsetWidth, barRect.width);
+    const ph = pill.offsetHeight || 25;
+    if (ph > maxPillH) maxPillH = ph;
+
+    let x = Math.max(0, Math.min(barRect.width - pw, it.midX - pw / 2));
+    let row = 0;
+    while (rowRights[row] != null && x < rowRights[row] + 8) {
+      // Allow a small horizontal nudge (up to 18px) before staggering to the next row
+      const nudged = rowRights[row] + 8;
+      if (nudged - x <= 18 && nudged + pw <= barRect.width) {
+        x = nudged;
+        break;
+      }
+      row += 1;
+    }
+
+    const topY = stemGap + row * (maxPillH + rowGap);
+    pill.style.left = `${x.toFixed(1)}px`;
+    pill.style.top = `${topY.toFixed(1)}px`;
+
+    const stemX = Math.max(4, Math.min(barRect.width - 4, it.midX));
+    stem.style.left = `${stemX.toFixed(1)}px`;
+    stem.style.height = `${(topY + 2).toFixed(1)}px`;
+
+    rowRights[row] = x + pw;
+  });
+
+  const totalH = stemGap + rowRights.length * maxPillH + Math.max(0, rowRights.length - 1) * rowGap + 2;
+  calloutsEl.style.height = `${Math.ceil(totalH)}px`;
+}
+
+function bindSegTooltips() {
+  if (IS_DISPLAY) return;
+  const wrap = $('#stage .segbar-wrap');
+  const tip = $('#seg-tooltip');
+  const bar = $('#segbar');
+  if (!wrap || !tip || !bar) return;
+
+  let activeTarget = null;
+
+  const hideTip = () => {
+    activeTarget = null;
+    tip.classList.add('hidden');
+  };
+
+  const showTipFor = (el) => {
+    if (segBarDragging || !el) { hideTip(); return; }
+    let src = el;
+    if (el.classList.contains('seg-callout-pill')) {
+      src = bar.querySelector(`.seg[data-i="${el.dataset.i}"]`) || el;
+    }
+    const name = (src.dataset.tipName || src.querySelector('.seg-name, .seg-compound-head, .seg-callout-name')?.textContent || '').trim();
+    if (!name) { hideTip(); return; }
+    const dur = src.dataset.tipDur || '';
+    const win = src.dataset.tipWindow || '';
+    const meta = [dur, win].filter(Boolean).join(' · ');
+    const tone = src.dataset.tone || '0';
+
+    tip.dataset.tone = tone;
+    tip.innerHTML = `
+      <span class="seg-callout-dot" aria-hidden="true"></span>
+      <span class="seg-tooltip-name">${esc(name)}</span>
+      ${meta ? `<span class="seg-tooltip-meta">${esc(meta)}</span>` : ''}
+    `;
+    tip.classList.remove('hidden');
+
+    const wrapRect = wrap.getBoundingClientRect();
+    const anchorRect = src.getBoundingClientRect();
+    const tipW = tip.offsetWidth;
+    const rawLeft = (anchorRect.left + anchorRect.right) / 2 - wrapRect.left;
+    const half = tipW / 2 + 4;
+    const clampedLeft = Math.max(half, Math.min(wrapRect.width - half, rawLeft));
+
+    tip.style.left = `${clampedLeft.toFixed(1)}px`;
+    tip.style.top = '0px';
+    activeTarget = el;
+  };
+
+  wrap.addEventListener('pointerover', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    if (e.target.closest('.seg-handle')) { hideTip(); return; }
+    const target = e.target.closest('.seg[data-i], .seg-compound[data-ci], .seg-callout-pill[data-i]');
+    if (!target) { hideTip(); return; }
+    if (target !== activeTarget) showTipFor(target);
+  });
+
+  wrap.addEventListener('pointerout', (e) => {
+    if (!activeTarget) return;
+    const related = e.relatedTarget;
+    if (!related || !wrap.contains(related) || related.closest('.seg-handle')) {
+      hideTip();
+    }
+  });
+
+  wrap.addEventListener('pointerdown', hideTip);
 }
 
 function updateDynamic() {
@@ -5427,19 +5739,15 @@ function updateDynamic() {
         cumPct.push(cumPct[cumPct.length - 1] + (d / total) * 100);
       });
 
-      document.querySelectorAll('#stage .seg-time').forEach((el) => {
-        const i = Number(el.dataset.i);
-        const t = pStartMs + (cumMs[i] ?? total);
-        el.textContent = Number.isFinite(t) ? fmtHM(t) : '—';
-        el.style.left = (cumPct[i] ?? 100).toFixed(3) + '%';
-      });
-      declutterSegTimes();
-
       const segEls = [...document.querySelectorAll('#stage .seg')];
       segEls.forEach((seg) => {
         const i = Number(seg.dataset.i);
         const durationMs = durations[i] || 0;
         seg.style.flexBasis = (cumPct[i + 1] - cumPct[i]).toFixed(3) + '%';
+        seg.dataset.tipDur = formatSegDurCompact(durationMs);
+        const winStart = pStartMs + (cumMs[i] ?? 0);
+        const winEnd = pStartMs + (cumMs[i + 1] ?? total);
+        seg.dataset.tipWindow = `${fmtHM(winStart)}–${fmtHM(winEnd)}`;
         const dur = seg.querySelector('.seg-dur');
         if (dur) dur.innerHTML = durationSmallSecHTML(durationMs);
         const fill = seg.querySelector('.seg-fill');
@@ -5447,6 +5755,15 @@ function updateDynamic() {
         if (fill) fill.style.width = '0%';
         seg.dataset.fillPct = '0';
       });
+      document.querySelectorAll('#stage .seg-time').forEach((el) => {
+        const i = Number(el.dataset.i);
+        const t = pStartMs + (cumMs[i] ?? total);
+        setSegTimeText(el, t);
+        el.style.left = (cumPct[i] ?? 100).toFixed(3) + '%';
+      });
+      positionSegTimes();
+      declutterSegTimes();
+      layoutSegLabels();
 
       const barEl = $('#segbar');
       const barRect = barEl ? barEl.getBoundingClientRect() : null;
@@ -5481,15 +5798,6 @@ function updateDynamic() {
         cumPct.push(cumPct[cumPct.length - 1] + (d / totalMs) * 100);
       });
 
-      document.querySelectorAll('#stage .seg-time[data-pi]').forEach((el) => {
-        const idx = Number(el.dataset.pi);
-        const hideZeroBuf = showBuffer && bufMs <= 500 && idx === renderSlots.length;
-        el.style.display = hideZeroBuf ? 'none' : '';
-        el.textContent = fmtHM(pStartMs + (cumMs[idx] ?? totalMs));
-        el.style.left = (cumPct[idx] ?? 100).toFixed(3) + '%';
-      });
-      declutterSegTimes();
-
       const bufEl = $('#seg-buffer');
       if (bufEl) {
         bufEl.style.flexBasis = ((bufMs / totalMs) * 100).toFixed(3) + '%';
@@ -5502,6 +5810,8 @@ function updateDynamic() {
         const i = Number(seg.dataset.i);
         seg.style.flexBasis = ((slotDurs[i] / totalMs) * 100).toFixed(3) + '%';
         seg.classList.toggle('empty', slotDurs[i] <= 0);
+        seg.dataset.tipDur = formatSegDurCompact(slotDurs[i]);
+        seg.dataset.tipWindow = `${fmtHM(pStartMs + (cumMs[i] ?? 0))}–${fmtHM(pStartMs + (cumMs[i + 1] ?? totalMs))}`;
         const durEl = seg.querySelector('.seg-dur');
         if (durEl) durEl.innerHTML = durationSmallSecHTML(slotDurs[i]);
         const fill = seg.querySelector('.seg-fill');
@@ -5522,6 +5832,17 @@ function updateDynamic() {
           subEl.dataset.fillPct = '0';
         });
       });
+
+      document.querySelectorAll('#stage .seg-time[data-pi]').forEach((el) => {
+        const idx = Number(el.dataset.pi);
+        const hideZeroBuf = showBuffer && bufMs <= 500 && idx === renderSlots.length;
+        el.style.display = hideZeroBuf ? 'none' : '';
+        setSegTimeText(el, pStartMs + (cumMs[idx] ?? totalMs));
+        el.style.left = (cumPct[idx] ?? 100).toFixed(3) + '%';
+      });
+      positionSegTimes();
+      declutterSegTimes();
+      layoutSegLabels();
 
       const presAnnH = $('#stage .seg-handle[data-pres-ann-handle]');
       if (presAnnH) {
@@ -5547,19 +5868,13 @@ function updateDynamic() {
       const cumPct = [0];
       durations.forEach((d) => cumPct.push(cumPct[cumPct.length - 1] + (d / total) * 100));
 
-      document.querySelectorAll('#stage .seg-time').forEach((el) => {
-        const i = Number(el.dataset.i);
-        const t = i < n ? proj.win[i].s : proj.win[n - 1].e;
-        el.textContent = Number.isFinite(t) ? fmtHM(t) : '—';
-        el.style.left = cumPct[i].toFixed(3) + '%';
-      });
-      declutterSegTimes();
-
       const segEls = [...document.querySelectorAll('#stage .seg')];
       segEls.forEach((seg) => {
         const i = Number(seg.dataset.i);
         const durationMs = durations[i];
         seg.style.flexBasis = (cumPct[i + 1] - cumPct[i]).toFixed(3) + '%';
+        seg.dataset.tipDur = formatSegDurCompact(durationMs);
+        if (proj.win[i]) seg.dataset.tipWindow = `${fmtHM(proj.win[i].s)}–${fmtHM(proj.win[i].e)}`;
         const dur = seg.querySelector('.seg-dur');
         if (dur) dur.innerHTML = durationSmallSecHTML(durationMs);
         const fill = seg.querySelector('.seg-fill');
@@ -5581,6 +5896,16 @@ function updateDynamic() {
           seg.dataset.fillPct = '0';
         }
       });
+
+      document.querySelectorAll('#stage .seg-time').forEach((el) => {
+        const i = Number(el.dataset.i);
+        const t = i < n ? proj.win[i].s : proj.win[n - 1].e;
+        setSegTimeText(el, t);
+        el.style.left = cumPct[i].toFixed(3) + '%';
+      });
+      positionSegTimes();
+      declutterSegTimes();
+      layoutSegLabels();
 
       // Center cutout drag dividers precisely inside the 5px gap between rounded pills
       const barEl = $('#segbar');
@@ -5643,10 +5968,9 @@ function updateDynamic() {
           const hideZeroBuf = showBuffer && bufMs <= 500 && idx === slots.length;
           const hideSkipped = idx > 0 && idx < slots.length && rt.skipped[idx - 1];
           el.style.display = (hideZeroBuf || hideSkipped) ? 'none' : '';
-          el.textContent = Number.isFinite(boundTimes[idx]) ? fmtHM(boundTimes[idx]) : '—';
+          setSegTimeText(el, boundTimes[idx]);
           el.style.left = pct.toFixed(3) + '%';
         });
-        declutterSegTimes();
 
         // Update live Buffer segment width & remaining duration
         const bufEl = $('#seg-buffer');
@@ -5663,6 +5987,8 @@ function updateDynamic() {
         const i = Number(seg.dataset.i);
         if (isClassPres) {
           seg.style.flexBasis = ((slotDurs[i] / totalMs) * 100).toFixed(3) + '%';
+          seg.dataset.tipDur = formatSegDurCompact(slotDurs[i]);
+          if (proj.win[i]) seg.dataset.tipWindow = `${fmtHM(proj.win[i].s)}–${fmtHM(proj.win[i].e)}`;
           const durEl = seg.querySelector('.seg-dur');
           if (durEl) durEl.innerHTML = durationSmallSecHTML(slotDurs[i]);
         }
@@ -5774,6 +6100,9 @@ function updateDynamic() {
   }
 
   if (document.title !== title) document.title = title;
+  positionSegTimes();
+  declutterSegTimes();
+  layoutSegLabels();
   ensureBarShaderLoop();
 }
 
@@ -7036,6 +7365,7 @@ const BAR_PALETTE_OPTIONS = [
       ['#3b82f6', '#a855f7', 'rgba(139, 92, 246, 0.28)'],
     ],
     uniform: ['#6366f1', '#22d3ee', 'rgba(99, 102, 241, 0.28)'],
+    ui: { a: '#6366f1', b: '#3b82f6', c: '#06b6d4', rgb: '99, 102, 241', rgb2: '34, 211, 238', textDark: '#38bdf8', textLight: '#0284c7' },
   },
   {
     id: 'ocean',
@@ -7048,6 +7378,7 @@ const BAR_PALETTE_OPTIONS = [
       ['#0369a1', '#818cf8', 'rgba(96, 165, 250, 0.26)'],
     ],
     uniform: ['#0284c7', '#38bdf8', 'rgba(56, 189, 248, 0.28)'],
+    ui: { a: '#1d4ed8', b: '#0284c7', c: '#0891b2', rgb: '37, 99, 235', rgb2: '56, 189, 248', textDark: '#38bdf8', textLight: '#0369a1' },
   },
   {
     id: 'forest',
@@ -7060,6 +7391,7 @@ const BAR_PALETTE_OPTIONS = [
       ['#0d9488', '#5eead4', 'rgba(94, 234, 212, 0.24)'],
     ],
     uniform: ['#059669', '#34d399', 'rgba(52, 211, 153, 0.26)'],
+    ui: { a: '#047857', b: '#059669', c: '#0d9488', rgb: '16, 185, 129', rgb2: '52, 211, 153', textDark: '#34d399', textLight: '#047857' },
   },
   {
     id: 'sunset',
@@ -7072,6 +7404,7 @@ const BAR_PALETTE_OPTIONS = [
       ['#b45309', '#f59e0b', 'rgba(245, 158, 11, 0.26)'],
     ],
     uniform: ['#ea580c', '#fb923c', 'rgba(251, 146, 60, 0.28)'],
+    ui: { a: '#c2410c', b: '#ea580c', c: '#d97706', rgb: '234, 88, 12', rgb2: '251, 146, 60', textDark: '#fb923c', textLight: '#c2410c' },
   },
   {
     id: 'berry',
@@ -7084,6 +7417,7 @@ const BAR_PALETTE_OPTIONS = [
       ['#be185d', '#fb7185', 'rgba(244, 114, 182, 0.26)'],
     ],
     uniform: ['#9333ea', '#f472b6', 'rgba(192, 132, 252, 0.28)'],
+    ui: { a: '#7e22ce', b: '#a21caf', c: '#be185d', rgb: '168, 85, 247', rgb2: '244, 114, 182', textDark: '#f472b6', textLight: '#9d174d' },
   },
   {
     id: 'slate',
@@ -7096,6 +7430,7 @@ const BAR_PALETTE_OPTIONS = [
       ['#3f3f46', '#d4d4d8', 'rgba(212, 212, 216, 0.2)'],
     ],
     uniform: ['#475569', '#cbd5e1', 'rgba(148, 163, 184, 0.22)'],
+    ui: { a: '#334155', b: '#475569', c: '#64748b', rgb: '148, 163, 184', rgb2: '203, 213, 225', textDark: '#cbd5e1', textLight: '#334155' },
   },
 ];
 
@@ -7108,7 +7443,7 @@ function resolvedBarPalette() {
 }
 
 function applyBarPaletteVars(pal) {
-  const s = document.body.style;
+  const s = document.documentElement.style;
   pal.tones.forEach((t, i) => {
     s.setProperty(`--pal-t${i}-a`, t[0]);
     s.setProperty(`--pal-t${i}-b`, t[1]);
@@ -7117,6 +7452,15 @@ function applyBarPaletteVars(pal) {
   s.setProperty('--pal-u-a', pal.uniform[0]);
   s.setProperty('--pal-u-b', pal.uniform[1]);
   s.setProperty('--pal-u-g', pal.uniform[2]);
+  if (pal.ui) {
+    s.setProperty('--accent-a', pal.ui.a);
+    s.setProperty('--accent-b', pal.ui.b);
+    s.setProperty('--accent-c', pal.ui.c);
+    s.setProperty('--accent-rgb', pal.ui.rgb);
+    s.setProperty('--accent2-rgb', pal.ui.rgb2);
+    s.setProperty('--accent-text-dark', pal.ui.textDark);
+    s.setProperty('--accent-text-light', pal.ui.textLight);
+  }
   document.body.dataset.barPalette = pal.id;
 }
 
@@ -7708,6 +8052,15 @@ function init() {
   document.body.classList.toggle('dim-fs', prefs.dimFs);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') ensureBarShaderLoop();
+  });
+  let segResizeRaf = 0;
+  window.addEventListener('resize', () => {
+    cancelAnimationFrame(segResizeRaf);
+    segResizeRaf = requestAnimationFrame(() => {
+      positionSegTimes();
+      declutterSegTimes();
+      layoutSegLabels(true);
+    });
   });
 
   // Register installable PWA service worker for offline reliability
