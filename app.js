@@ -462,6 +462,9 @@ let prefs = Object.assign(
   {
     sound: true,
     warnChime: true,
+    soundType: 'chime',
+    soundVolume: 0.75,
+    soundRepeat: '1',
     visualFlash: true,
     barStyle: 'auto',
     barStyleSeed: 0,
@@ -593,6 +596,7 @@ function exitDatePreview({ fromFsExit = false } = {}) {
   const returnDateKey = previewMode.dateKey || 'default';
   const wasNativeFs = previewMode.enteredNativeFs;
   stopVoiceListening();
+  dismissActiveAlert('main');
   previewBeeped.clear();
   previewMode = {
     active: false,
@@ -1464,8 +1468,44 @@ function fmtHM(t) {
 
 /* ================= Sound Cues ================= */
 
+const SOUND_OPTIONS = [
+  { id: 'chime',   name: 'Classic Chime', sub: 'Crisp two-note',          repeatMs: 1850 },
+  { id: 'bell',    name: 'Zen Bell',      sub: 'Warm resonant chime',     repeatMs: 2400 },
+  { id: 'marimba', name: 'Soft Marimba',  sub: 'Gentle wooden triad',     repeatMs: 1950 },
+  { id: 'harp',    name: 'Crystal Harp',  sub: 'Airy shimmer arpeggio',   repeatMs: 2150 },
+  { id: 'gong',    name: 'Warm Gong',     sub: 'Deep lecture-hall bowl',  repeatMs: 2600 },
+  { id: 'pulse',   name: 'Digital Pulse', sub: 'Clear modern double-pip', repeatMs: 1700 },
+];
+
+const SOUND_REPEAT_OPTIONS = [
+  { id: '1',     label: '1×',              count: 1 },
+  { id: '2',     label: '2×',              count: 2 },
+  { id: '3',     label: '3×',              count: 3 },
+  { id: '5',     label: '5×',              count: 5 },
+  { id: 'until', label: 'Until dismissed', count: Infinity },
+];
+
+function resolvedSoundOption(id = prefs.soundType) {
+  return SOUND_OPTIONS.find((s) => s.id === id) || SOUND_OPTIONS[0];
+}
+
+function resolvedSoundVolume(vol = prefs.soundVolume) {
+  const n = Number(vol);
+  if (!Number.isFinite(n)) return 0.75;
+  return Math.max(0.1, Math.min(1, n));
+}
+
+function resolvedSoundRepeat(rep = prefs.soundRepeat) {
+  const key = String(rep ?? '1');
+  return SOUND_REPEAT_OPTIONS.find((r) => r.id === key) || SOUND_REPEAT_OPTIONS[0];
+}
+
 let audioCtx = null;
+let audioMaster = null;
+const activeCueCleanups = new Set();
 const beeped = new Set();
+let activeAlert = null;
+let activeAlertSeq = 0;
 
 function ensureAudio() {
   audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -1473,65 +1513,304 @@ function ensureAudio() {
   return audioCtx;
 }
 
-// Gentle single pre-end warning cue for Talk / Q&A
+function ensureAudioBus() {
+  const ctx = ensureAudio();
+  if (!audioMaster) {
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -8;
+    comp.knee.value = 14;
+    comp.ratio.value = 4;
+    comp.attack.value = 0.003;
+    comp.release.value = 0.16;
+    comp.connect(ctx.destination);
+    audioMaster = comp;
+  }
+  return { ctx, out: audioMaster };
+}
+
+function stopPlayingCues() {
+  for (const fn of [...activeCueCleanups]) fn();
+}
+
+// Plays one pass of the selected notification sound ('warn' | 'end' | 'cap')
+function playNotificationCue(kind = 'end', { soundId = null, volume = null, force = false } = {}) {
+  if (IS_DISPLAY) return false;
+  if (!force && !prefs.sound) return false;
+  if (kind === 'warn' && !force && !prefs.warnChime) return false;
+  try {
+    const { ctx, out } = ensureAudioBus();
+    const snd = resolvedSoundOption(soundId || prefs.soundType).id;
+    const vol = resolvedSoundVolume(volume ?? prefs.soundVolume);
+    // Perceptual loudness curve with soft-limiter headroom at 100%
+    const masterGain = Math.pow(vol, 1.35) * 1.15;
+    const t0 = ctx.currentTime + 0.005;
+
+    const cueGain = ctx.createGain();
+    cueGain.gain.setValueAtTime(masterGain, t0);
+    cueGain.connect(out);
+
+    const oscs = [];
+    let maxEnd = 0.35;
+
+    const addTone = (freq, startOff, dur, peak, { type = 'sine', attack = 0.015, lpFreq = 0 } = {}) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0 + startOff);
+
+      const tStart = t0 + startOff;
+      const tPeak = tStart + Math.min(attack, dur * 0.4);
+      const tEnd = tStart + dur;
+      g.gain.setValueAtTime(0.0001, tStart);
+      g.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), tPeak);
+      g.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+      if (lpFreq > 0) {
+        const flt = ctx.createBiquadFilter();
+        flt.type = 'lowpass';
+        flt.frequency.setValueAtTime(lpFreq, tStart);
+        osc.connect(flt).connect(g).connect(cueGain);
+      } else {
+        osc.connect(g).connect(cueGain);
+      }
+      osc.start(tStart);
+      osc.stop(tEnd + 0.04);
+      oscs.push(osc);
+      if (startOff + dur + 0.08 > maxEnd) maxEnd = startOff + dur + 0.08;
+    };
+
+    if (snd === 'bell') {
+      if (kind === 'warn') {
+        addTone(783.99, 0, 0.72, 0.34);
+        addTone(783.99 * 2.756, 0, 0.36, 0.09);
+      } else if (kind === 'cap') {
+        [523.25, 659.25, 783.99].forEach((f, idx) => {
+          const off = idx * 0.22;
+          addTone(f, off, 0.78, 0.44);
+          addTone(f * 2.756, off, 0.34, 0.13);
+        });
+      } else {
+        addTone(523.25, 0, 1.45, 0.56, { attack: 0.008 });
+        addTone(523.25 * 2.756, 0, 0.82, 0.17, { attack: 0.006 });
+        addTone(523.25 * 5.404, 0, 0.36, 0.06, { attack: 0.004 });
+      }
+    } else if (snd === 'marimba') {
+      const strike = (f, off, dur, peak) => {
+        addTone(f, off, dur, peak, { type: 'triangle', attack: 0.008, lpFreq: 2600 });
+        addTone(f * 4, off, 0.065, peak * 0.26, { type: 'sine', attack: 0.004 });
+      };
+      if (kind === 'warn') {
+        strike(392.0, 0, 0.26, 0.38);
+        strike(523.25, 0.14, 0.34, 0.42);
+      } else if (kind === 'cap') {
+        [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => strike(f, idx * 0.13, 0.34, 0.54));
+      } else {
+        [523.25, 659.25, 783.99].forEach((f, idx) => strike(f, idx * 0.15, 0.42, 0.58));
+      }
+    } else if (snd === 'harp') {
+      const pluck = (f, off, dur, peak) => {
+        addTone(f, off, dur, peak, { type: 'sine', attack: 0.01 });
+        addTone(f * 2, off, dur * 0.55, peak * 0.22, { type: 'sine', attack: 0.008 });
+      };
+      if (kind === 'warn') {
+        pluck(698.46, 0, 0.48, 0.32);
+        pluck(1046.5, 0.14, 0.56, 0.34);
+      } else if (kind === 'cap') {
+        [698.46, 880.0, 1046.5, 1396.91, 1567.98].forEach((f, idx) => pluck(f, idx * 0.09, 0.52, 0.42));
+      } else {
+        [698.46, 880.0, 1046.5, 1567.98].forEach((f, idx) => pluck(f, idx * 0.11, 0.72, 0.46));
+      }
+    } else if (snd === 'gong') {
+      if (kind === 'warn') {
+        addTone(293.66, 0, 0.88, 0.42, { attack: 0.03 });
+        addTone(440.0, 0, 0.6, 0.16, { attack: 0.04 });
+      } else if (kind === 'cap') {
+        [0, 0.32].forEach((off) => {
+          addTone(220.0, off, 0.95, 0.52, { attack: 0.02, lpFreq: 1600 });
+          addTone(329.63, off, 0.75, 0.28, { attack: 0.025 });
+          addTone(659.25, off, 0.42, 0.12, { attack: 0.012 });
+        });
+      } else {
+        addTone(196.0, 0, 1.75, 0.58, { type: 'sine', attack: 0.035 });
+        addTone(197.6, 0, 1.65, 0.32, { type: 'sine', attack: 0.04 });
+        addTone(293.66, 0.02, 1.35, 0.28, { type: 'triangle', attack: 0.04, lpFreq: 1200 });
+        addTone(587.33, 0.01, 0.78, 0.11, { type: 'sine', attack: 0.018 });
+      }
+    } else if (snd === 'pulse') {
+      if (kind === 'warn') {
+        addTone(783.99, 0, 0.18, 0.34, { type: 'triangle', attack: 0.008, lpFreq: 2400 });
+      } else if (kind === 'cap') {
+        [0, 0.16, 0.32].forEach((off) => {
+          addTone(987.77, off, 0.13, 0.46, { type: 'square', attack: 0.006, lpFreq: 2400 });
+        });
+      } else {
+        [0, 0.2].forEach((off) => {
+          addTone(880.0, off, 0.16, 0.46, { type: 'square', attack: 0.006, lpFreq: 2400 });
+          addTone(880.0, off, 0.17, 0.24, { type: 'sine', attack: 0.006 });
+        });
+      }
+    } else {
+      // Classic Chime (default)
+      if (kind === 'warn') {
+        addTone(659.25, 0, 0.34, 0.38, { attack: 0.025 });
+      } else if (kind === 'cap') {
+        [0, 0.18, 0.36].forEach((off) => {
+          addTone(987.77, off, 0.15, 0.48, { type: 'triangle', attack: 0.015 });
+        });
+      } else {
+        [880.0, 1174.66].forEach((f, idx) => {
+          addTone(f, idx * 0.22, 0.26, 0.52, { attack: 0.018 });
+          addTone(f * 2, idx * 0.22, 0.14, 0.08, { attack: 0.01 });
+        });
+      }
+    }
+
+    let cleaned = false;
+    const finishTimer = setTimeout(() => {
+      cleaned = true;
+      activeCueCleanups.delete(cleanup);
+      try { cueGain.disconnect(); } catch { /* noop */ }
+    }, Math.round((maxEnd + 0.18) * 1000));
+
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(finishTimer);
+      activeCueCleanups.delete(cleanup);
+      try {
+        const nowT = ctx.currentTime;
+        cueGain.gain.cancelScheduledValues(nowT);
+        cueGain.gain.setValueAtTime(Math.max(0.0001, cueGain.gain.value), nowT);
+        cueGain.gain.exponentialRampToValueAtTime(0.0001, nowT + 0.04);
+        oscs.forEach((o) => { try { o.stop(nowT + 0.05); } catch { /* noop */ } });
+        setTimeout(() => { try { cueGain.disconnect(); } catch { /* noop */ } }, 90);
+      } catch { /* noop */ }
+    };
+    activeCueCleanups.add(cleanup);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function renderAlertBanner() {
+  const el = $('#alert-banner');
+  if (!el) return;
+  if (!activeAlert || IS_DISPLAY) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const sub = activeAlert.total === Infinity
+    ? 'Repeating until dismissed · Esc to silence'
+    : `Chime ${activeAlert.played} of ${activeAlert.total} · Esc to silence`;
+  el.innerHTML = `
+    <span class="alert-banner-ico" aria-hidden="true">${ICO.bell}</span>
+    <span class="alert-banner-copy">
+      <span class="alert-banner-title">${esc(activeAlert.label)}</span>
+      <span class="alert-banner-sub">${esc(sub)}</span>
+    </span>
+    <button type="button" class="btn xs alert-banner-dismiss" id="btn-dismiss-alert">Dismiss</button>
+  `;
+  el.classList.remove('hidden');
+  $('#btn-dismiss-alert')?.addEventListener('click', () => dismissActiveAlert());
+}
+
+function updateTestSoundButton() {
+  const btn = $('#btn-test-sound');
+  if (!btn) return;
+  const ringingTest = Boolean(activeAlert && activeAlert.source === 'test');
+  btn.classList.toggle('is-ringing', ringingTest);
+  btn.textContent = ringingTest ? 'Stop' : 'Test';
+  btn.title = ringingTest ? 'Stop test alert (Esc)' : 'Play notification alert with current settings';
+}
+
+function dismissActiveAlert(sourceFilter = null, { stopAudio = true } = {}) {
+  if (!activeAlert) return false;
+  if (sourceFilter && activeAlert.source !== sourceFilter) return false;
+  clearTimeout(activeAlert.timer);
+  activeAlert = null;
+  if (stopAudio) stopPlayingCues();
+  renderAlertBanner();
+  updateTestSoundButton();
+  return true;
+}
+
+function startRepeatingAlert({ kind = 'end', source = 'main', label = "Time's up", flash = true } = {}) {
+  if (!prefs.sound || IS_DISPLAY) return;
+  dismissActiveAlert(null, { stopAudio: true });
+
+  const rep = resolvedSoundRepeat();
+  if (rep.count <= 1) {
+    playNotificationCue(kind);
+    return;
+  }
+
+  const seq = ++activeAlertSeq;
+  activeAlert = {
+    seq,
+    kind,
+    source,
+    label,
+    total: rep.count,
+    played: 0,
+    timer: null,
+    flash,
+  };
+
+  const playNext = () => {
+    if (!activeAlert || activeAlert.seq !== seq) return;
+    if (!prefs.sound) {
+      dismissActiveAlert();
+      return;
+    }
+    activeAlert.played += 1;
+    playNotificationCue(activeAlert.kind);
+    if (activeAlert.played > 1 && activeAlert.flash && activeAlert.source === 'main') {
+      triggerVisualFlash('over');
+    }
+    renderAlertBanner();
+    updateTestSoundButton();
+
+    const curSnd = resolvedSoundOption();
+    if (activeAlert.played < activeAlert.total) {
+      activeAlert.timer = setTimeout(playNext, curSnd.repeatMs);
+    } else {
+      // Let the final chime finish ringing, then clear banner automatically
+      activeAlert.timer = setTimeout(() => {
+        if (activeAlert && activeAlert.seq === seq) {
+          dismissActiveAlert(null, { stopAudio: false });
+        }
+      }, Math.min(1400, curSnd.repeatMs));
+    }
+  };
+
+  playNext();
+}
+
+// Gentle single pre-end warning cue for Talk / Q&A (always plays once)
 function warnChime() {
-  if (!prefs.sound || !prefs.warnChime || IS_DISPLAY) return;
-  try {
-    const ctx = ensureAudio();
-    const t0 = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = 659.25; // E5 soft tone
-    gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(0.24, t0 + 0.03);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.32);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(t0);
-    osc.stop(t0 + 0.35);
-  } catch { /* audio unavailable */ }
+  playNotificationCue('warn');
 }
 
-// Standard two-note end-of-activity / end-of-talk / end-of-Q&A chime
-function chime() {
-  if (!prefs.sound || IS_DISPLAY) return;
-  try {
-    const ctx = ensureAudio();
-    const t0 = ctx.currentTime;
-    [0, 0.22].forEach((offset, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = i === 0 ? 880 : 1174.66;
-      gain.gain.setValueAtTime(0.0001, t0 + offset);
-      gain.gain.exponentialRampToValueAtTime(0.35, t0 + offset + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + 0.18);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(t0 + offset);
-      osc.stop(t0 + offset + 0.2);
-    });
-  } catch { /* audio unavailable */ }
+// Standard end-of-activity / end-of-talk / end-of-Q&A / Quick Timer chime (honors repeat setting)
+function chime(opts = {}) {
+  startRepeatingAlert({
+    kind: 'end',
+    source: opts.source || 'main',
+    label: opts.label || "Time's up",
+    flash: opts.flash !== false,
+  });
 }
 
-// Distinct triple pulse when combined X+Y total cap is reached while still talking
-function capChime() {
-  if (!prefs.sound || IS_DISPLAY) return;
-  try {
-    const ctx = ensureAudio();
-    const t0 = ctx.currentTime;
-    [0, 0.18, 0.36].forEach((offset) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.value = 987.77;
-      gain.gain.setValueAtTime(0.0001, t0 + offset);
-      gain.gain.exponentialRampToValueAtTime(0.3, t0 + offset + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + 0.14);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(t0 + offset);
-      osc.stop(t0 + offset + 0.16);
-    });
-  } catch { /* audio unavailable */ }
+// Distinct insistent cue when combined X+Y total cap is reached while still talking (honors repeat setting)
+function capChime(opts = {}) {
+  startRepeatingAlert({
+    kind: 'cap',
+    source: opts.source || 'main',
+    label: opts.label || 'Total time cap reached',
+    flash: opts.flash !== false,
+  });
 }
 
 // Silent-room visual flash across the card border (and mirrored to Pop-Out Display)
@@ -3714,6 +3993,7 @@ function startSessionNow() {
   rt.index = 0;
   rt.done = false;
   rt.sessionStartedAt = now;
+  dismissActiveAlert('main');
   clearPhaseBeeps(session.id, 0);
 
   const first = slots[0];
@@ -3745,6 +4025,7 @@ function beginPresentationTalk() {
   if (!slot || slot.kind !== 'presentation') return;
 
   stopVoiceListening();
+  dismissActiveAlert('main');
   inlineIntroEdit = false;
   const now = Date.now();
   if (rt.sessionStartedAt == null) rt.sessionStartedAt = now;
@@ -3831,6 +4112,7 @@ function togglePause() {
     resolvePauseIfActive(session, rt, Date.now());
   } else {
     rt.pausedAt = Date.now();
+    dismissActiveAlert('main');
   }
   saveRuntime();
   renderStage();
@@ -3874,6 +4156,7 @@ function jumpToSlot(targetIdx) {
 
   resolvePauseIfActive(session, rt, now);
   stopVoiceListening();
+  dismissActiveAlert('main');
 
   // Close out the currently active slot's elapsed time cleanly if jumping mid-run
   if (!rt.done && rt.index >= 0 && rt.index < slots.length && rt.index !== targetIdx) {
@@ -3945,6 +4228,7 @@ function nextStep() {
   if (!slot) return;
   const now = Date.now();
   resolvePauseIfActive(session, rt, now);
+  dismissActiveAlert('main');
 
   if (slot.kind === 'activity') {
     rt.ends[rt.index] = now;
@@ -3980,6 +4264,7 @@ function skipCurrentSlot() {
   if (rt.index < 0 || rt.done) return;
   resolvePauseIfActive(session, rt, Date.now());
   stopVoiceListening();
+  dismissActiveAlert('main');
   rt.skipped[rt.index] = true;
   advanceToSlot(session, rt, rt.index + 1, Date.now());
   saveRuntime();
@@ -3994,6 +4279,7 @@ function jumpToSpeaker(idx) {
   if (idx < 0 || idx >= slots.length) return;
   const rt = rtFor(session.id);
   stopVoiceListening();
+  dismissActiveAlert('main');
   rt.done = false;
   rt.index = idx;
   rt.phase = 'ready';
@@ -4013,6 +4299,7 @@ function prevStep() {
   const slots = sessionSlots(session);
   resolvePauseIfActive(session, rt, Date.now());
   stopVoiceListening();
+  dismissActiveAlert('main');
   rt.graceEndAt = null;
   rt.introStartedAt = null;
 
@@ -4102,7 +4389,10 @@ function adjustCurrent(ms) {
     setAdjustMs(rt, rt.index, rt.phase, nextAdj);
   }
 
-  if (ms > 0) clearPhaseBeeps(session.id, rt.index);
+  if (ms > 0) {
+    clearPhaseBeeps(session.id, rt.index);
+    dismissActiveAlert('main');
+  }
   saveRuntime();
   updateDynamic();
 }
@@ -4132,6 +4422,7 @@ function restartSession() {
   if (isDryRunPreview(session)) {
     disarmRestart();
     stopVoiceListening();
+    dismissActiveAlert('main');
     previewMode.rt = freshClassRuntime(false);
     previewBeeped.clear();
     renderStage();
@@ -4155,6 +4446,7 @@ function restartSession() {
 
   disarmRestart();
   stopVoiceListening();
+  dismissActiveAlert('main');
   runtime.byClass[session.id] = {
     index: session.kind === 'conference' ? 0 : -1,
     phase: session.kind === 'conference' ? 'ready' : 'run',
@@ -4409,7 +4701,10 @@ function updateDynamic() {
         const eKey = `end:${session.id}:${rt.index}:${rt.phase}`;
         if (!bSet.has(eKey)) {
           bSet.add(eKey);
-          chime();
+          const endLabel = slot.kind === 'presentation'
+            ? `${slot.name} · ${rt.phase === 'qa' ? 'Q&A time up' : 'Talk time up'}`
+            : `${slot.name} · Time's up`;
+          chime({ label: endLabel, source: 'main' });
           triggerVisualFlash('over');
         }
       }
@@ -4423,7 +4718,7 @@ function updateDynamic() {
           const cKey = `cap:${session.id}:${rt.index}:talk`;
           if (!bSet.has(cKey)) {
             bSet.add(cKey);
-            capChime();
+            capChime({ label: `${slot.name} · Total cap reached`, source: 'main' });
             triggerVisualFlash('over');
           }
         }
@@ -4951,6 +5246,7 @@ function setSettingsTab(tab) {
   });
   if (settingsTab === 'display') {
     renderBarStylePicker();
+    renderSoundSettings();
     ensureBarShaderLoop();
   }
 }
@@ -4968,6 +5264,7 @@ function openSettings({ focusSync = false, tab = null } = {}) {
 
 function closeSettings() {
   disarmSetupAction();
+  dismissActiveAlert('test');
   $('#settings-overlay').classList.add('hidden');
 }
 
@@ -5907,6 +6204,7 @@ function closeQuickTimer() {
 }
 
 function qtStartPreset(min, label) {
+  dismissActiveAlert('qt');
   const m = Math.max(1, Math.min(180, Number(min) || 5));
   qt.totalMs = m * 60000;
   qt.remainingMs = qt.totalMs;
@@ -5924,6 +6222,7 @@ function qtTogglePause() {
     qt.remainingMs = qtRemainingMs();
     qt.running = false;
     qt.startedAt = null;
+    dismissActiveAlert('qt');
   } else {
     qt.startedAt = Date.now();
     qt.running = true;
@@ -5940,11 +6239,13 @@ function qtAddMs(ms) {
     qt.totalMs = Math.max(qt.totalMs, qtRemainingMs());
     qt.beeped = false;
     qt.warned = false;
+    dismissActiveAlert('qt');
   }
   updateQuickTimerDynamic();
 }
 
 function qtReset() {
+  dismissActiveAlert('qt');
   qt.running = false;
   qt.startedAt = null;
   qt.remainingMs = qt.totalMs;
@@ -5999,7 +6300,7 @@ function updateQuickTimerDynamic() {
 
   if (qt.running && overdue && !qt.beeped) {
     qt.beeped = true;
-    chime();
+    chime({ label: `${qt.label || 'Quick Timer'} · Time's up`, source: 'qt', flash: false });
     triggerVisualFlash('over', false);
   }
 
@@ -6682,6 +6983,43 @@ function renderBarPalettePicker() {
     </button>`).join('');
 }
 
+function renderSoundSettings() {
+  const typeEl = $('#sound-type-picker');
+  if (typeEl) {
+    const cur = resolvedSoundOption().id;
+    typeEl.innerHTML = SOUND_OPTIONS.map((snd) => `
+      <button type="button" class="sound-opt ${cur === snd.id ? 'active' : ''}" data-sound-type="${snd.id}" role="radio" aria-checked="${cur === snd.id}">
+        <span class="sound-opt-top">
+          <span class="sound-opt-name">${esc(snd.name)}</span>
+          <span class="sound-opt-ico" aria-hidden="true">${ICO.bell}</span>
+        </span>
+        <span class="sound-opt-sub">${esc(snd.sub)}</span>
+      </button>`).join('');
+  }
+
+  const volRange = $('#sound-volume-range');
+  const volVal = $('#sound-volume-val');
+  const pct = Math.round(resolvedSoundVolume() * 100);
+  if (volRange) {
+    volRange.value = String(pct);
+    volRange.style.setProperty('--vol-pct', `${((pct - 10) / 90) * 100}%`);
+  }
+  if (volVal) volVal.textContent = `${pct}%`;
+
+  const repEl = $('#sound-repeat-picker');
+  if (repEl) {
+    const curRep = resolvedSoundRepeat().id;
+    repEl.innerHTML = SOUND_REPEAT_OPTIONS.map((opt) => `
+      <button type="button" class="speed-opt ${curRep === opt.id ? 'active' : ''}" data-sound-repeat="${opt.id}" role="radio" aria-checked="${curRep === opt.id}">
+        ${esc(opt.label)}
+      </button>`).join('');
+  }
+
+  const unmuteBtn = $('#btn-sound-unmute-inline');
+  if (unmuteBtn) unmuteBtn.classList.toggle('hidden', Boolean(prefs.sound));
+  updateTestSoundButton();
+}
+
 /* ================= Top Bar & Theme ================= */
 
 function updateSoundButton() {
@@ -6696,7 +7034,13 @@ function toggleSoundMute({ toast = false } = {}) {
   prefs.sound = !prefs.sound;
   savePrefs();
   updateSoundButton();
-  if (prefs.sound) chime();
+  if (prefs.sound) {
+    playNotificationCue('end');
+  } else {
+    dismissActiveAlert(null, { stopAudio: true });
+    stopPlayingCues();
+  }
+  renderSoundSettings();
   if (toast) showToast(prefs.sound ? 'Sound chimes on' : 'Sound chimes muted');
 }
 
@@ -6721,6 +7065,7 @@ function toggleStartOrPause() {
 function switchToSessionById(sessionId) {
   if (!sessionId || runtime.selected === sessionId) return;
   stopVoiceListening();
+  dismissActiveAlert('main');
   inlineIntroEdit = false;
   plannerSubpanel = null;
   expandedGroupNotes.clear();
@@ -7000,6 +7345,69 @@ function init() {
     showToast(`Color palette: ${resolvedBarPalette().name}`);
   });
 
+  $('#sound-type-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sound-type]');
+    if (!btn) return;
+    prefs.soundType = btn.dataset.soundType;
+    savePrefs();
+    dismissActiveAlert('test');
+    renderSoundSettings();
+    const snd = resolvedSoundOption();
+    if (prefs.sound) {
+      stopPlayingCues();
+      playNotificationCue('end');
+      showToast(`Notification sound: ${snd.name}`);
+    } else {
+      showToast(`Saved ${snd.name} (sound is muted)`);
+    }
+  });
+
+  const volRange = $('#sound-volume-range');
+  volRange?.addEventListener('input', () => {
+    const pct = Math.max(10, Math.min(100, Number(volRange.value) || 75));
+    prefs.soundVolume = pct / 100;
+    savePrefs();
+    volRange.style.setProperty('--vol-pct', `${((pct - 10) / 90) * 100}%`);
+    const volVal = $('#sound-volume-val');
+    if (volVal) volVal.textContent = `${pct}%`;
+  });
+  volRange?.addEventListener('change', () => {
+    const pct = Math.max(10, Math.min(100, Number(volRange.value) || 75));
+    prefs.soundVolume = pct / 100;
+    savePrefs();
+    if (prefs.sound && !activeAlert) {
+      stopPlayingCues();
+      playNotificationCue('end');
+    }
+  });
+
+  $('#sound-repeat-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sound-repeat]');
+    if (!btn) return;
+    prefs.soundRepeat = btn.dataset.soundRepeat;
+    savePrefs();
+    dismissActiveAlert('test');
+    renderSoundSettings();
+    showToast(`Time-up repeat: ${resolvedSoundRepeat().label}`);
+  });
+
+  $('#btn-test-sound')?.addEventListener('click', () => {
+    if (activeAlert && activeAlert.source === 'test') {
+      dismissActiveAlert('test');
+      return;
+    }
+    if (!prefs.sound) {
+      showToast('Sound is muted — click Unmute to test');
+      return;
+    }
+    const snd = resolvedSoundOption();
+    startRepeatingAlert({ kind: 'end', source: 'test', label: `Test · ${snd.name}`, flash: false });
+  });
+
+  $('#btn-sound-unmute-inline')?.addEventListener('click', () => {
+    if (!prefs.sound) toggleSoundMute({ toast: true });
+  });
+
   optAura?.addEventListener('change', () => {
     prefs.phaseAura = optAura.checked;
     savePrefs();
@@ -7042,6 +7450,11 @@ function init() {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && activeAlert) {
+      e.preventDefault();
+      dismissActiveAlert();
+      return;
+    }
     const shortcutsOverlay = $('#shortcuts-overlay');
     if (shortcutsOverlay && !shortcutsOverlay.classList.contains('hidden')) {
       if (e.key === 'Escape' || e.key === '?') {

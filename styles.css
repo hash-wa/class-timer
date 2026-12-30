@@ -205,6 +205,105 @@ button, label, input, select, textarea { touch-action: manipulation; }
 body.fs .toast,
 body.display-mode .toast { display: none !important; }
 
+/* Floating repeating-alert banner (visible even in fullscreen, hidden on Pop-Out projector) */
+.alert-banner {
+  position: fixed;
+  bottom: 1.35rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0.78rem;
+  padding: 0.58rem 0.65rem 0.58rem 0.95rem;
+  border-radius: 999px;
+  background: rgba(15, 22, 40, 0.95);
+  border: 1px solid rgba(251, 113, 133, 0.62);
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.5),
+    0 0 28px rgba(244, 63, 94, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: var(--text);
+  z-index: 95;
+  max-width: min(36rem, calc(100vw - 1.5rem));
+  animation: alert-banner-in 0.22s cubic-bezier(.22, 1, .36, 1);
+}
+
+html.light .alert-banner {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(225, 29, 72, 0.48);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.2), 0 0 24px rgba(244, 63, 94, 0.16);
+}
+
+.alert-banner.hidden,
+body.display-mode .alert-banner { display: none !important; }
+
+@keyframes alert-banner-in {
+  from { opacity: 0; transform: translate(-50%, 0.7rem) scale(0.96); }
+  to   { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+.alert-banner-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+  background: rgba(244, 63, 94, 0.18);
+  color: var(--red);
+  flex-shrink: 0;
+  animation: alert-bell-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes alert-bell-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.36); transform: scale(1); }
+  50%      { box-shadow: 0 0 0 6px rgba(244, 63, 94, 0); transform: scale(1.06); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alert-banner, .alert-banner-ico { animation: none; }
+}
+
+.alert-banner-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.08rem;
+}
+
+.alert-banner-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alert-banner-sub {
+  font-size: 0.73rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.alert-banner-dismiss {
+  flex-shrink: 0;
+  border-radius: 999px !important;
+  padding: 0.42rem 0.95rem !important;
+  font-weight: 700 !important;
+  background: linear-gradient(135deg, #e11d48, #fb7185) !important;
+  border-color: transparent !important;
+  color: #fff !important;
+  box-shadow: 0 4px 14px rgba(244, 63, 94, 0.36);
+}
+
+.alert-banner-dismiss:hover {
+  filter: brightness(1.08);
+}
+
 /* Quick Timer live dot on topbar button when running in background */
 #btn-quick-timer { position: relative; }
 #btn-quick-timer.qt-live::after {
@@ -4098,6 +4197,169 @@ html.light .date-pill-meta.over {
   font-size: 0.67rem;
   color: var(--muted);
   line-height: 1.15;
+}
+
+/* Notification Sound Picker, Volume Slider & Repeat Controls */
+.sound-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+#btn-sound-unmute-inline {
+  color: var(--amber);
+  border-color: rgba(251, 191, 36, 0.42);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+#btn-sound-unmute-inline.hidden { display: none; }
+
+#btn-test-sound.is-ringing {
+  color: var(--red);
+  border-color: rgba(251, 113, 133, 0.65);
+  background: rgba(244, 63, 94, 0.16);
+}
+
+.sound-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.48rem;
+}
+
+@media (max-width: 520px) {
+  .sound-picker {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.sound-opt {
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  padding: 0.56rem 0.68rem;
+  border-radius: 0.78rem;
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s, background 0.14s, transform 0.12s;
+}
+
+.sound-opt:hover {
+  border-color: rgba(148, 197, 255, 0.45);
+  background: var(--surface-hover);
+}
+
+.sound-opt.active {
+  border-color: var(--cyan);
+  background: rgba(6, 182, 212, 0.12);
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.35);
+}
+
+.sound-opt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  width: 100%;
+}
+
+.sound-opt-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.sound-opt-ico {
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.sound-opt.active .sound-opt-ico {
+  color: var(--cyan);
+  opacity: 1;
+}
+
+.sound-opt-sub {
+  font-size: 0.68rem;
+  color: var(--muted);
+  line-height: 1.2;
+}
+
+.volume-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: min(14.5rem, 100%);
+  flex-shrink: 0;
+}
+
+.vol-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  min-width: 9rem;
+  height: 0.42rem;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--accent-b) 0%,
+    var(--cyan) var(--vol-pct, 75%),
+    var(--surface-hover) var(--vol-pct, 75%),
+    var(--surface-hover) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.vol-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 1.08rem;
+  height: 1.08rem;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--cyan);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.vol-slider::-webkit-slider-thumb:hover { transform: scale(1.1); }
+
+.vol-slider::-moz-range-thumb {
+  width: 1.08rem;
+  height: 1.08rem;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--cyan);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+
+.vol-slider:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 4px;
+}
+
+.vol-val {
+  min-width: 2.8rem;
+  text-align: right;
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+#sound-repeat-picker {
+  flex-wrap: wrap;
 }
 
 /* ---------- History Insights & Quick Timer ---------- */

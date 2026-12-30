@@ -131,6 +131,39 @@
           </section>
 
           <section>
+            <div class="display-group">
+              <div class="display-group-head">
+                <div>
+                  <h3 style="margin-bottom:0.15rem">Notification Sound</h3>
+                  <p class="muted" style="margin:0">Applies to activity time-up, Talk/Q&amp;A cues, and Quick Timer alerts.</p>
+                </div>
+                <div class="sound-head-actions">
+                  <button type="button" id="btn-sound-unmute-inline" class="btn xs ghost hidden" title="Unmute notification chimes">Muted · Unmute</button>
+                  <button type="button" id="btn-test-sound" class="btn xs accent-outline">Test</button>
+                </div>
+              </div>
+              <div id="sound-type-picker" class="sound-picker" role="radiogroup" aria-label="Notification sound"></div>
+              <div class="display-subrow">
+                <div>
+                  <div class="display-subrow-title">Loudness</div>
+                  <div class="display-subrow-sub">Volume for pre-end warnings and time-up alerts</div>
+                </div>
+                <div class="volume-control">
+                  <input type="range" id="sound-volume-range" class="vol-slider" min="10" max="100" step="5" value="75" aria-label="Notification loudness">
+                  <span id="sound-volume-val" class="vol-val">75%</span>
+                </div>
+              </div>
+              <div class="display-subrow">
+                <div>
+                  <div class="display-subrow-title">Repeat on time up</div>
+                  <div class="display-subrow-sub">How many times the chime plays when a timer hits 0:00</div>
+                </div>
+                <div id="sound-repeat-picker" class="speed-picker" role="radiogroup" aria-label="Notification repeat count"></div>
+              </div>
+            </div>
+          </section>
+
+          <section>
             <h3>Visuals</h3>
             <div class="toggle-list">
               <label class="toggle-row">
@@ -281,13 +314,14 @@
             <div class="shortcut-row"><span>Fullscreen</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
             <div class="shortcut-row"><span>Mute / Unmute chimes</span><span class="shortcut-keys"><kbd>M</kbd></span></div>
             <div class="shortcut-row"><span>Light / Dark theme</span><span class="shortcut-keys"><kbd>D</kbd></span></div>
-            <div class="shortcut-row"><span>Shortcuts / Close</span><span class="shortcut-keys"><kbd>?</kbd><kbd>Esc</kbd></span></div>
+            <div class="shortcut-row"><span>Shortcuts / Dismiss alert</span><span class="shortcut-keys"><kbd>?</kbd><kbd>Esc</kbd></span></div>
           </div>
         </div>
       </div>
     </div>
   </div>
 
+  <div id="alert-banner" class="alert-banner hidden" role="alert" aria-live="assertive"></div>
   <div id="sync-toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js?v=__BUILD__"></script>
