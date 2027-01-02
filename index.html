@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="styles.css?v=__BUILD__">
 </head>
 <body>
+  <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
   <header class="topbar">
     <div class="brand">
       <svg class="ico ico-brand" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9 2h6M12 2v3"/></svg>
@@ -31,6 +32,10 @@
         <span class="sync-top-dot"></span>
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
         <span id="sync-top-label">Sync</span>
+      </button>
+      <button id="btn-conferences" class="icon-btn conf-top-btn" title="Conferences (C) — talks, defenses &amp; symposiums" aria-label="Conferences">
+        <span class="conf-top-dot" aria-hidden="true"></span>
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
       </button>
       <button id="btn-quick-timer" class="icon-btn qt-top-btn" title="Quick Timer (Q) — standalone break or exercise countdown" aria-label="Quick Timer">
         <span class="qt-top-dot" aria-hidden="true"></span>
@@ -84,28 +89,28 @@
         </button>
       </div>
       <div class="panel-body" id="panel-body">
-        <!-- Tab 1: Schedule (Classes & Senior Conferences) -->
+        <!-- Tab 1: Schedule (Semesters, Classes & Senior Conferences) -->
         <div class="setup-pane" data-spane="schedule">
           <section>
             <div class="sec-head">
               <div>
-                <h3>Classes</h3>
-                <p class="muted">Schedule your recurring classes. Edit daily plans right on the stage with <strong>Plan</strong>.</p>
+                <h3>Semesters</h3>
+                <p class="muted">Set your term start/end dates and holidays once. Past semesters stay archived with their plans and history.</p>
               </div>
-              <button id="btn-add-class" class="btn xs accent-outline">+ New class</button>
+              <button id="btn-add-semester" class="btn xs accent-outline">+ New semester</button>
             </div>
-            <div id="classes-list"></div>
+            <div id="semesters-panel"></div>
           </section>
 
           <section>
             <div class="sec-head">
               <div>
-                <h3>Senior Conferences</h3>
-                <p class="muted">Standalone presentation sessions (default 20m talk + 5m Q&amp;A) with advisor intro notes and hands-free auto-start. Edit speakers and timing on the stage with <strong>Plan</strong>.</p>
+                <h3 id="classes-sec-heading">Classes</h3>
+                <p class="muted">Schedule your recurring classes. Edit daily plans right on the stage with <strong>Plan</strong>.</p>
               </div>
-              <button id="btn-add-conference" class="btn xs accent-outline">+ New conference</button>
+              <button id="btn-add-class" class="btn xs accent-outline">+ New class</button>
             </div>
-            <div id="conferences-list"></div>
+            <div id="classes-list"></div>
           </section>
         </div>
 
@@ -180,6 +185,48 @@
                   <div class="display-subrow-sub">How many times the chime plays when a timer hits 0:00</div>
                 </div>
                 <div id="sound-repeat-picker" class="speed-picker" role="radiogroup" aria-label="Notification repeat count"></div>
+              </div>
+            </div>
+          </section>
+
+          <section>
+            <div class="display-group">
+              <div class="display-group-head">
+                <div>
+                  <h3 style="margin-bottom:0.15rem">Classroom Mood</h3>
+                  <p class="muted" style="margin:0">Lifts the room before class and at the finish line while keeping active work calm. Syncs to Pop-Out Display.</p>
+                </div>
+                <button type="button" id="btn-test-celebration" class="btn xs accent-outline" title="Preview finish-line celebration">Preview</button>
+              </div>
+              <div class="display-subrow">
+                <div>
+                  <div class="display-subrow-title">Mood level</div>
+                  <div class="display-subrow-sub">Switch to Off anytime for exams or formal conferences</div>
+                </div>
+                <div id="mood-level-picker" class="speed-picker" role="radiogroup" aria-label="Classroom mood level"></div>
+              </div>
+              <div class="display-subrow">
+                <div>
+                  <div class="display-subrow-title">Standby backdrop</div>
+                  <div class="display-subrow-sub">Ultra-slow ambient motion while students walk in — fades out once class starts</div>
+                </div>
+                <div id="standby-ambient-picker" class="speed-picker" role="radiogroup" aria-label="Standby ambient backdrop"></div>
+              </div>
+              <div class="toggle-list" style="margin-top:0.2rem">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Standby mood &amp; welcome strip</span>
+                    <span class="toggle-sub">Day &amp; semester-aware welcome line plus a 1-click on-stage prep note before class</span>
+                  </span>
+                  <span class="switch"><input type="checkbox" id="opt-standby-msg"><span class="switch-track"></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Final 10-second pulse</span>
+                    <span class="toggle-sub">Subtle rhythmic glow on the last 10 seconds to help the room wrap up together</span>
+                  </span>
+                  <span class="switch"><input type="checkbox" id="opt-final-ten"><span class="switch-track"></span></span>
+                </label>
               </div>
             </div>
           </section>
@@ -284,6 +331,24 @@
     </div>
   </div>
 
+  <div id="conferences-overlay" class="overlay hidden">
+    <div class="panel conf-panel" role="dialog" aria-modal="true" aria-label="Conferences">
+      <div class="panel-head">
+        <div class="qt-head-left">
+          <svg class="ico ico-brand" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+          <h2>Conferences</h2>
+        </div>
+        <div class="qt-head-actions">
+          <button type="button" id="btn-add-conference" class="btn xs accent-outline">+ New conference</button>
+          <button type="button" id="btn-close-conferences" class="icon-btn" title="Close (Esc)" aria-label="Close Conferences">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="panel-body" id="conferences-body"></div>
+    </div>
+  </div>
+
   <div id="history-overlay" class="overlay hidden">
     <div class="panel" role="dialog" aria-modal="true" aria-label="Run History">
       <div class="panel-head">
@@ -358,7 +423,9 @@
             <h3>Classes &amp; Views</h3>
             <div class="shortcut-row"><span>Switch class / conference</span><span class="shortcut-keys"><kbd>1</kbd><span class="unit">–</span><kbd>9</kbd></span></div>
             <div class="shortcut-row"><span>Edit Plan</span><span class="shortcut-keys"><kbd>E</kbd></span></div>
+            <div class="shortcut-row"><span>Conferences</span><span class="shortcut-keys"><kbd>C</kbd></span></div>
             <div class="shortcut-row"><span>Quick Timer</span><span class="shortcut-keys"><kbd>Q</kbd></span></div>
+            <div class="shortcut-row"><span>Kudos celebration burst</span><span class="shortcut-keys"><kbd>K</kbd></span></div>
             <div class="shortcut-row"><span>Fullscreen / Preview Plan</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
             <div class="shortcut-row"><span>Mute / Unmute chimes</span><span class="shortcut-keys"><kbd>M</kbd></span></div>
             <div class="shortcut-row"><span>Light / Dark theme</span><span class="shortcut-keys"><kbd>D</kbd></span></div>
@@ -369,6 +436,8 @@
     </div>
   </div>
 
+  <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+  <div id="mood-banner" class="mood-banner hidden" role="status" aria-live="polite"></div>
   <div id="alert-banner" class="alert-banner hidden" role="alert" aria-live="assertive"></div>
   <div id="sync-toast" class="toast hidden" role="status" aria-live="polite"></div>
 

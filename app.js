@@ -33,6 +33,13 @@ function isoDateKey(d = new Date()) {
   return `${y}-${m}-${day}`;
 }
 
+function isValidIsoDate(iso) {
+  if (typeof iso !== 'string' || !/^(19|20)\d{2}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(y, m - 1, d, 12, 0, 0, 0);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
 function parseISODate(iso) {
   const [y, m, d] = String(iso || '').split('-').map(Number);
   return new Date(y || 2026, (m || 1) - 1, d || 1, 12, 0, 0, 0);
@@ -281,12 +288,18 @@ function getEditablePlan(cls, { mutate = false } = {}) {
 
 function upcomingMeetingDates(cls, count = 4) {
   const out = [];
-  const base = new Date();
+  const bounds = classTermBounds(cls);
+  const todayIso = isoDateKey();
+  if (bounds.end && todayIso > bounds.end) return out;
+  const startIso = (bounds.start && bounds.start > todayIso) ? bounds.start : todayIso;
+  const base = parseISODate(startIso);
   base.setHours(12, 0, 0, 0);
-  for (let offset = 0; offset < 28 && out.length < count; offset++) {
+  for (let offset = 0; offset < 90 && out.length < count; offset++) {
     const d = new Date(base);
     d.setDate(base.getDate() + offset);
-    if (classMeetsOn(cls, d)) out.push(isoDateKey(d));
+    const dk = isoDateKey(d);
+    if (bounds.end && dk > bounds.end) break;
+    if (classMeetsOn(cls, d)) out.push(dk);
   }
   return out;
 }
@@ -323,11 +336,16 @@ function defaultPresentationsPlan(groupCount = 4) {
   };
 }
 
-function defaultConference(name = 'Senior Conference') {
+function defaultConference(name = 'Senior Conference', semesterId = '') {
   return {
     id: uid(),
     name,
+    date: '',
     start: '',
+    semesterId: semesterId || '',
+    pinned: false,
+    podiumCues: true,
+    audienceSafe: false,
     talkMin: 20,
     qaMin: 5,
     talkWarnMin: 5,
@@ -337,7 +355,7 @@ function defaultConference(name = 'Senior Conference') {
     introTimedSec: 90,
     voiceCues: 'welcome, floor is yours, take it away',
     speakers: [
-      { id: uid(), name: 'Presenter 1', title: '', notes: '' },
+      { id: uid(), kind: 'speaker', name: 'Presenter 1', title: '', notes: '', talkMin: null, qaMin: null },
     ],
   };
 }
@@ -354,9 +372,44 @@ function defaultClassPlan() {
   };
 }
 
+function inferSemesterName(d = new Date()) {
+  const m = d.getMonth(); // 0=Jan..11=Dec
+  const y = d.getFullYear();
+  if (m <= 4) return `Spring ${y}`;
+  if (m <= 6) return `Summer ${y}`;
+  if (m === 11 && d.getDate() >= 18) return `Spring ${y + 1}`;
+  return `Fall ${y}`;
+}
+
+function suggestNextSemesterName(curName = '', d = new Date()) {
+  const m = /^(Spring|Summer|Fall|Winter)\s+(\d{4})$/i.exec((curName || '').trim());
+  if (m) {
+    const term = m[1].toLowerCase();
+    const y = Number(m[2]);
+    if (term === 'spring') return `Fall ${y}`;
+    if (term === 'summer') return `Fall ${y}`;
+    if (term === 'fall') return `Spring ${y + 1}`;
+    if (term === 'winter') return `Spring ${y}`;
+  }
+  return inferSemesterName(d);
+}
+
+function defaultSemester(name = inferSemesterName()) {
+  return {
+    id: uid(),
+    name,
+    start: '',
+    end: '',
+    breaks: [],
+  };
+}
+
 function defaultConfig() {
   const setId = uid();
+  const sem = defaultSemester();
   return {
+    semesters: [sem],
+    activeSemesterId: sem.id,
     activitySets: [{
       id: setId,
       name: 'Standard Class',
@@ -367,9 +420,9 @@ function defaultConfig() {
       ],
     }],
     classes: [
-      { id: uid(), name: 'Class A', start: '09:40', durationMin: 60, setId, plan: defaultClassPlan() },
-      { id: uid(), name: 'Class B', start: '10:50', durationMin: 60, setId, plan: defaultClassPlan() },
-      { id: uid(), name: 'Class C', start: '12:00', durationMin: 60, setId, plan: defaultClassPlan() },
+      { id: uid(), name: 'Class A', start: '09:40', durationMin: 60, setId, semesterId: sem.id, startDate: '', endDate: '', plan: defaultClassPlan() },
+      { id: uid(), name: 'Class B', start: '10:50', durationMin: 60, setId, semesterId: sem.id, startDate: '', endDate: '', plan: defaultClassPlan() },
+      { id: uid(), name: 'Class C', start: '12:00', durationMin: 60, setId, semesterId: sem.id, startDate: '', endDate: '', plan: defaultClassPlan() },
     ],
     conferences: [defaultConference('Senior Conference')],
   };
@@ -383,6 +436,30 @@ function migrateConfig(raw) {
   if (!Array.isArray(cfg.classes)) cfg.classes = [];
   if (!Array.isArray(cfg.conferences)) cfg.conferences = [defaultConference('Senior Conference')];
 
+  // Normalize semesters (auto-wrap legacy configs into a single active semester with open dates)
+  if (!Array.isArray(cfg.semesters) || !cfg.semesters.length) {
+    cfg.semesters = [defaultSemester()];
+  }
+  cfg.semesters.forEach((sem) => {
+    if (!sem.id) sem.id = uid();
+    sem.name = String(sem.name || '').trim() || 'Semester';
+    sem.start = isValidIsoDate(sem.start) ? sem.start : '';
+    sem.end = isValidIsoDate(sem.end) ? sem.end : '';
+    if (sem.start && sem.end && sem.end < sem.start) sem.end = sem.start;
+    if (!Array.isArray(sem.breaks)) sem.breaks = [];
+    sem.breaks = sem.breaks
+      .filter((b) => b && isValidIsoDate(b.start))
+      .map((b) => {
+        const bEnd = isValidIsoDate(b.end) && b.end >= b.start ? b.end : b.start;
+        return { id: b.id || uid(), name: String(b.name || '').trim() || 'No Class', start: b.start, end: bEnd };
+      })
+      .sort((a, b) => a.start.localeCompare(b.start));
+  });
+  if (!cfg.activeSemesterId || !cfg.semesters.some((s) => s.id === cfg.activeSemesterId)) {
+    cfg.activeSemesterId = cfg.semesters[0].id;
+  }
+  const semIdSet = new Set(cfg.semesters.map((s) => s.id));
+
   cfg.activitySets.forEach((s) => {
     if (!s.id) s.id = uid();
     if (!Array.isArray(s.activities)) s.activities = [];
@@ -395,6 +472,19 @@ function migrateConfig(raw) {
 
   cfg.classes.forEach((c) => {
     if (!c.id) c.id = uid();
+    if (!c.semesterId || !semIdSet.has(c.semesterId)) {
+      c.semesterId = cfg.activeSemesterId;
+    }
+    c.startDate = isValidIsoDate(c.startDate) ? c.startDate : '';
+    c.endDate = isValidIsoDate(c.endDate) ? c.endDate : '';
+    if (c.startDate && c.endDate && c.endDate < c.startDate) c.endDate = c.startDate;
+    c.welcomeNote = typeof c.welcomeNote === 'string' ? c.welcomeNote : '';
+    c.factPack = typeof c.factPack === 'string' ? c.factPack : 'none';
+    c.customFacts = Array.isArray(c.customFacts)
+      ? c.customFacts.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+    c.customFactsAnchorDay = Number.isFinite(Number(c.customFactsAnchorDay)) ? Math.floor(Number(c.customFactsAnchorDay)) : null;
+
     if (!c.plan || typeof c.plan !== 'object') {
       const linked = cfg.activitySets.find((s) => s.id === c.setId);
       const acts = linked
@@ -421,7 +511,8 @@ function migrateConfig(raw) {
       c.plan = normalizePlanObj(c.plan);
     }
 
-    // Normalize & prune date-specific plans older than 14 days
+    // Normalize date-specific plans; preserve dated plans in archived semesters
+    const isArchivedCls = c.semesterId !== cfg.activeSemesterId;
     if (!c.datedPlans || typeof c.datedPlans !== 'object') {
       c.datedPlans = {};
     } else {
@@ -429,7 +520,7 @@ function migrateConfig(raw) {
       cutoff.setDate(cutoff.getDate() - 14);
       const cutoffKey = isoDateKey(cutoff);
       for (const dk of Object.keys(c.datedPlans)) {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || dk < cutoffKey) {
+        if (!isValidIsoDate(dk) || (!isArchivedCls && dk < cutoffKey)) {
           delete c.datedPlans[dk];
         } else {
           c.datedPlans[dk] = normalizePlanObj(c.datedPlans[dk]);
@@ -461,11 +552,16 @@ function migrateConfig(raw) {
   });
 
   cfg.conferences.forEach((conf) => {
-    const def = defaultConference(conf.name || 'Senior Conference');
+    const def = defaultConference(conf.name || 'Senior Conference', cfg.activeSemesterId);
     Object.assign(conf, {
       id: conf.id || def.id,
       name: conf.name || def.name,
+      date: isValidIsoDate(conf.date) ? conf.date : '',
       start: typeof conf.start === 'string' ? conf.start : '',
+      semesterId: (conf.semesterId && semIdSet.has(conf.semesterId)) ? conf.semesterId : '',
+      pinned: !!conf.pinned,
+      podiumCues: conf.podiumCues !== false,
+      audienceSafe: !!conf.audienceSafe,
       talkMin: Math.max(1, Math.round(Number(conf.talkMin) || 20)),
       qaMin: Math.max(0, Math.round(Number(conf.qaMin ?? 5))),
       talkWarnMin: Math.max(0, Math.round(Number(conf.talkWarnMin ?? 5))),
@@ -478,9 +574,21 @@ function migrateConfig(raw) {
     });
     conf.speakers.forEach((sp, idx) => {
       if (!sp.id) sp.id = uid();
-      if (!sp.name) sp.name = `Presenter ${idx + 1}`;
-      if (typeof sp.title !== 'string') sp.title = '';
-      if (typeof sp.notes !== 'string') sp.notes = '';
+      sp.kind = sp.kind === 'break' ? 'break' : 'speaker';
+      if (sp.kind === 'break') {
+        if (!sp.name) sp.name = 'Break';
+        sp.durationMin = Math.max(1, Math.round(Number(sp.durationMin) || 10));
+        sp.title = '';
+        sp.notes = '';
+      } else {
+        if (!sp.name) sp.name = `Presenter ${idx + 1}`;
+        if (typeof sp.title !== 'string') sp.title = '';
+        if (typeof sp.notes !== 'string') sp.notes = '';
+        const tOv = Number(sp.talkMin);
+        sp.talkMin = (sp.talkMin != null && sp.talkMin !== '' && Number.isFinite(tOv) && tOv >= 1) ? Math.round(tOv) : null;
+        const qOv = Number(sp.qaMin);
+        sp.qaMin = (sp.qaMin != null && sp.qaMin !== '' && Number.isFinite(qOv) && qOv >= 0) ? Math.round(qOv) : null;
+      }
     });
   });
 
@@ -501,6 +609,10 @@ function defaultPrefs() {
     barStyleSeed: 0,
     barSpeed: 'calm',
     barPalette: 'aurora',
+    classroomMood: 'subtle',
+    standbyAmbient: 'auto',
+    standbyMessage: true,
+    finalTenPulse: true,
     phaseAura: true,
     colorArc: true,
     theme: 'dark',
@@ -513,6 +625,7 @@ function defaultPrefs() {
 const SYNCABLE_PREF_KEYS = [
   'sound', 'warnChime', 'soundType', 'soundVolume', 'soundRepeat', 'visualFlash',
   'timerFont', 'rollDigits', 'barStyle', 'barSpeed', 'barPalette',
+  'classroomMood', 'standbyAmbient', 'standbyMessage', 'finalTenPulse',
   'phaseAura', 'colorArc', 'theme', 'keepAwake', 'dimFs',
 ];
 
@@ -547,17 +660,29 @@ const plannerUndoStack = [];
 let plannerQuickFillTab = 'recent'; // 'recent' | 'frequent' | 'templates'
 let plannerCopyScope = 'day'; // 'day' | 'schedule' | 'rules' (for Presentation mode Copy to)
 let expandedGroupNotes = new Set();
+let expandedSpeakerTimingIds = new Set();
 let inlineIntroEdit = false;
+let editingWelcomeNote = false;
+let stageHideNotes = false;
+const halfwayNoted = new Set();
 let settingsTab = 'schedule'; // 'schedule' | 'display' | 'templates' | 'sync'
 let expandedTemplateIds = new Set();
+let creatingSemester = false;
+let creatingConference = false;
+let expandedClassDateIds = new Set();
+let expandedClassFactIds = new Set();
+const factShuffleOffset = {};
 let historyFilter = 'all';
 let historyClassFilter = 'all';
+let historySemesterFilter = 'all';
 let selectedApplyTargets = new Set();
 let previewMode = {
   active: false,
   classId: null,
+  sessionKind: 'class',
   dateKey: 'default',
   plan: null,
+  conf: null,
   rt: null,
   enteredNativeFs: false,
 };
@@ -593,14 +718,14 @@ function isDryRunPreview(session = null) {
   if (IS_DISPLAY || !previewMode.active) return false;
   const s = session || currentSession();
   const sid = s && (s.id || s.data?.id);
-  return Boolean(s && s.kind === 'class' && sid === previewMode.classId);
+  return Boolean(s && (s.kind === 'class' || s.kind === 'conference') && sid === previewMode.classId);
 }
 
 function previewNavDatesFor(cls) {
   const set = new Set(upcomingMeetingDates(cls, 4));
   if (cls.datedPlans) {
     Object.keys(cls.datedPlans)
-      .filter((dk) => /^\d{4}-\d{2}-\d{2}$/.test(dk))
+      .filter((dk) => isValidIsoDate(dk))
       .forEach((dk) => set.add(dk));
   }
   if (previewMode.dateKey && previewMode.dateKey !== 'default') set.add(previewMode.dateKey);
@@ -613,18 +738,33 @@ function loadPreviewDate(cls, dk) {
     : cls.plan;
   previewMode.dateKey = dk || 'default';
   previewMode.plan = clonePlanObj(srcPlan);
+  previewMode.conf = null;
   previewMode.rt = freshClassRuntime(false);
+  previewBeeped.clear();
+  stopVoiceListening();
+}
+
+function loadPreviewConference(conf) {
+  previewMode.dateKey = 'default';
+  previewMode.plan = null;
+  previewMode.conf = JSON.parse(JSON.stringify(conf));
+  previewMode.rt = freshClassRuntime(true);
   previewBeeped.clear();
   stopVoiceListening();
 }
 
 function enterDatePreview(dateKey = plannerDateKey) {
   const session = currentSession();
-  if (!session || session.kind !== 'class') return;
+  if (!session) return;
   previewMode.active = true;
   previewMode.classId = session.id;
+  previewMode.sessionKind = session.kind;
   previewMode.enteredNativeFs = !!document.fullscreenElement;
-  loadPreviewDate(session.data, dateKey || 'default');
+  if (session.kind === 'conference') {
+    loadPreviewConference(session.data);
+  } else {
+    loadPreviewDate(session.data, dateKey || 'default');
+  }
   document.body.classList.add('preview-fs');
   if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
     document.documentElement.requestFullscreen().catch(() => {});
@@ -634,7 +774,7 @@ function enterDatePreview(dateKey = plannerDateKey) {
 
 function stepPreviewDate(delta) {
   const session = currentSession();
-  if (!isDryRunPreview(session)) return;
+  if (!isDryRunPreview(session) || session.kind !== 'class') return;
   const dates = previewNavDatesFor(session.data);
   const idx = dates.indexOf(previewMode.dateKey);
   const nextIdx = Math.max(0, Math.min(dates.length - 1, idx + delta));
@@ -653,8 +793,10 @@ function exitDatePreview({ fromFsExit = false } = {}) {
   previewMode = {
     active: false,
     classId: null,
+    sessionKind: 'class',
     dateKey: 'default',
     plan: null,
+    conf: null,
     rt: null,
     enteredNativeFs: false,
   };
@@ -742,6 +884,12 @@ const ICO = {
   clock: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
   mic: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8"/></svg>',
   skipFwd: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>',
+  eye: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+  pin: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>',
+  coffee: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8h1a4 4 0 0 1 0 8h-1"/><path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/><line x1="6" y1="1" x2="6" y2="4"/><line x1="10" y1="1" x2="10" y2="4"/><line x1="14" y1="1" x2="14" y2="4"/></svg>',
+  preview: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>',
+  sparkles: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/><path d="M5 3v4M3 5h4M19 17v4M17 19h4"/></svg>',
 };
 
 /* ================= DOM & Escaping Helpers ================= */
@@ -751,10 +899,51 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-/* ================= Unified Session Model ================= */
+/* ================= Unified Session & Semester Model ================= */
 
-function sortedClasses() {
-  return [...config.classes].sort((a, b) => a.start.localeCompare(b.start));
+function activeSemester() {
+  if (!Array.isArray(config.semesters) || !config.semesters.length) return null;
+  return config.semesters.find((s) => s.id === config.activeSemesterId) || config.semesters[0];
+}
+
+function semesterForClass(cls) {
+  if (!cls || !Array.isArray(config.semesters) || !config.semesters.length) return activeSemester();
+  return config.semesters.find((s) => s.id === cls.semesterId) || activeSemester();
+}
+
+function classesInSemester(semId) {
+  const targetId = semId || activeSemester()?.id;
+  if (!targetId) return [...config.classes];
+  return config.classes.filter((c) => (c.semesterId || targetId) === targetId);
+}
+
+function sortedClasses(semId = null) {
+  return classesInSemester(semId).sort((a, b) => a.start.localeCompare(b.start));
+}
+
+function classTermBounds(cls) {
+  const sem = semesterForClass(cls);
+  const start = (cls && cls.startDate) || (sem && sem.start) || '';
+  const end = (cls && cls.endDate) || (sem && sem.end) || '';
+  return {
+    sem,
+    start,
+    end: (start && end && end < start) ? start : end,
+    breaks: (sem && Array.isArray(sem.breaks)) ? sem.breaks : [],
+  };
+}
+
+function findBreakOnDate(bounds, iso) {
+  if (!bounds || !bounds.breaks || !bounds.breaks.length || !iso) return null;
+  return bounds.breaks.find((b) => b.start && iso >= b.start && iso <= (b.end || b.start)) || null;
+}
+
+function semesterStatus(sem, nowMs = Date.now()) {
+  if (!sem || (!sem.start && !sem.end)) return 'unbounded';
+  const todayIso = isoDateKey(new Date(nowMs));
+  if (sem.start && todayIso < sem.start) return 'upcoming';
+  if (sem.end && todayIso > sem.end) return 'ended';
+  return 'active';
 }
 
 function findSession(id) {
@@ -770,7 +959,59 @@ function classDays(cls) {
 }
 
 function classMeetsOn(cls, date) {
-  return classDays(cls).includes(date.getDay());
+  if (!classDays(cls).includes(date.getDay())) return false;
+  const iso = isoDateKey(date);
+  const bounds = classTermBounds(cls);
+  if (bounds.start && iso < bounds.start) return false;
+  if (bounds.end && iso > bounds.end) return false;
+  if (findBreakOnDate(bounds, iso)) return false;
+  return true;
+}
+
+function findNextMeetingStart(cls, afterMs = Date.now()) {
+  const bounds = classTermBounds(cls);
+  const todayIso = isoDateKey(new Date(afterMs));
+  if (bounds.end && todayIso > bounds.end) return null;
+  const scanStartIso = (bounds.start && bounds.start > todayIso) ? bounds.start : todayIso;
+  const baseDay = parseISODate(scanStartIso);
+  for (let offset = 0; offset < 90; offset++) {
+    const day = new Date(baseDay);
+    day.setDate(baseDay.getDate() + offset);
+    const dk = isoDateKey(day);
+    if (bounds.end && dk > bounds.end) return null;
+    if (!classMeetsOn(cls, day)) continue;
+    const startMs = startOnDate(cls, day);
+    if (startMs + classDurationMinForDate(cls, dk) * 60000 > afterMs) return startMs;
+  }
+  return null;
+}
+
+function classTermStatus(cls, nowMs = Date.now()) {
+  const bounds = classTermBounds(cls);
+  const todayIso = isoDateKey(new Date(nowMs));
+  const breakObj = findBreakOnDate(bounds, todayIso);
+  const nextMs = findNextMeetingStart(cls, nowMs);
+  const nextIso = nextMs != null ? isoDateKey(new Date(nextMs)) : null;
+
+  let weekNum = null;
+  let totalWeeks = null;
+  if (bounds.start && bounds.end) {
+    const sDate = parseISODate(bounds.start);
+    const eDate = parseISODate(bounds.end);
+    totalWeeks = Math.max(1, Math.ceil(((eDate - sDate) / 86400000 + 1) / 7));
+    if (todayIso >= bounds.start && todayIso <= bounds.end) {
+      weekNum = Math.min(totalWeeks, Math.floor((parseISODate(todayIso) - sDate) / (7 * 86400000)) + 1);
+    }
+  } else if (bounds.start && todayIso >= bounds.start) {
+    weekNum = Math.floor((parseISODate(todayIso) - parseISODate(bounds.start)) / (7 * 86400000)) + 1;
+  }
+
+  let phase = 'active';
+  if (bounds.end && (todayIso > bounds.end || nextMs == null)) phase = 'ended';
+  else if (bounds.start && todayIso < bounds.start) phase = 'upcoming';
+  else if (breakObj) phase = 'break';
+
+  return { phase, nextMs, nextIso, breakObj, bounds, weekNum, totalWeeks };
 }
 
 function startDateFromHHMM(hhmm, baseDate = new Date()) {
@@ -842,24 +1083,103 @@ function isPreviewingPlannerDate(session) {
   return Boolean(session.data.datedPlans && session.data.datedPlans[activeDk]);
 }
 
+function conferenceItemDurMin(conf, sp) {
+  if (!sp) return 0;
+  if (sp.kind === 'break') return Math.max(1, Math.round(Number(sp.durationMin) || 10));
+  const talk = sp.talkMin != null ? sp.talkMin : conf.talkMin;
+  const qa = sp.qaMin != null ? sp.qaMin : conf.qaMin;
+  return Math.max(1, talk) + Math.max(0, qa);
+}
+
+function conferenceTotalMin(conf) {
+  if (!conf || !Array.isArray(conf.speakers)) return 0;
+  return conf.speakers.reduce((sum, sp) => sum + conferenceItemDurMin(conf, sp), 0);
+}
+
+function conferenceCounts(conf) {
+  const list = (conf && Array.isArray(conf.speakers)) ? conf.speakers : [];
+  let speakers = 0;
+  let breaks = 0;
+  list.forEach((sp) => {
+    if (sp.kind === 'break') breaks += 1;
+    else speakers += 1;
+  });
+  return { speakers, breaks };
+}
+
+function conferenceStatus(conf, nowMs = Date.now()) {
+  const todayIso = isoDateKey(new Date(nowMs));
+  const date = isValidIsoDate(conf?.date) ? conf.date : '';
+  if (!date) return { state: 'unscheduled', date: '', targetMs: null, diffDays: 0 };
+  const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return +d; };
+  const dayDate = parseISODate(date);
+  const diffDays = Math.round((startOfDay(+dayDate) - startOfDay(nowMs)) / 86400000);
+  const targetMs = (conf.start && /^\d{1,2}:\d{2}$/.test(conf.start))
+    ? +startDateFromHHMM(conf.start, dayDate)
+    : +dayDate;
+  if (date === todayIso) return { state: 'today', date, targetMs, diffDays: 0 };
+  if (date > todayIso) return { state: 'upcoming', date, targetMs, diffDays: Math.max(1, diffDays) };
+  return { state: 'past', date, targetMs, diffDays };
+}
+
+function isConferenceLive(conf) {
+  const rt = runtime.byClass && runtime.byClass[conf.id];
+  return Boolean(rt && rt.index >= 0 && !rt.done && (rt.startedAt != null || rt.sessionStartedAt != null));
+}
+
+function visibleTopbarConferences(active = currentSession(), nowMs = Date.now()) {
+  const todayIso = isoDateKey(new Date(nowMs));
+  return config.conferences.filter((conf) => (
+    (active && active.kind === 'conference' && active.id === conf.id)
+    || isConferenceLive(conf)
+    || (isValidIsoDate(conf.date) && conf.date === todayIso)
+    || !!conf.pinned
+  ));
+}
+
+function nextUpcomingSlotInfo(slots, rt, fromIdx) {
+  if (!slots || !slots.length) return null;
+  for (let i = fromIdx + 1; i < slots.length; i++) {
+    if (rt && rt.skipped && rt.skipped[i]) continue;
+    const s = slots[i];
+    return { index: i, slot: s };
+  }
+  return null;
+}
+
 function sessionSlots(session) {
   if (!session) return [];
   if (session.kind === 'conference') {
-    const conf = session.data;
-    return conf.speakers.map((sp) => ({
-      kind: 'presentation',
-      id: sp.id,
-      name: sp.name,
-      title: sp.title || '',
-      notes: sp.notes || '',
-      talkMin: conf.talkMin,
-      qaMin: conf.qaMin,
-      talkWarnMin: conf.talkWarnMin,
-      qaWarnSec: conf.qaWarnSec,
-      rollUnusedToQa: !!conf.rollUnusedToQa,
-      handoffPause: conf.handoffPause !== false,
-      isConference: true,
-    }));
+    const conf = (isDryRunPreview(session) && previewMode.conf) ? previewMode.conf : session.data;
+    return conf.speakers.map((sp) => {
+      if (sp.kind === 'break') {
+        return {
+          kind: 'activity',
+          id: sp.id,
+          name: sp.name || 'Break',
+          min: Math.max(1, Math.round(Number(sp.durationMin) || 10)),
+          fill: false,
+          isBreak: true,
+          isConference: true,
+        };
+      }
+      const talkMin = sp.talkMin != null ? sp.talkMin : conf.talkMin;
+      const qaMin = sp.qaMin != null ? sp.qaMin : conf.qaMin;
+      return {
+        kind: 'presentation',
+        id: sp.id,
+        name: sp.name,
+        title: sp.title || '',
+        notes: sp.notes || '',
+        talkMin,
+        qaMin,
+        talkWarnMin: Math.min(conf.talkWarnMin, talkMin),
+        qaWarnSec: conf.qaWarnSec,
+        rollUnusedToQa: !!conf.rollUnusedToQa,
+        handoffPause: conf.handoffPause !== false,
+        isConference: true,
+      };
+    });
   }
 
   return planToSlots(activePlanFor(session.data));
@@ -868,8 +1188,8 @@ function sessionSlots(session) {
 function sessionDurationMin(session) {
   if (!session) return 0;
   if (session.kind === 'conference') {
-    const c = session.data;
-    return c.speakers.length * (c.talkMin + c.qaMin);
+    const conf = (isDryRunPreview(session) && previewMode.conf) ? previewMode.conf : session.data;
+    return conferenceTotalMin(conf);
   }
   const cls = session.data;
   if (cls.durationMin && cls.durationMin > 0) return cls.durationMin;
@@ -885,13 +1205,15 @@ function scheduledStartMs(session, rt = null) {
   if (!sessionHasSchedule(session)) return actualSessionStartMs(session, rt || {});
   if (session.kind === 'class') {
     const cls = session.data;
-    if (rt && rt.planDateKey && /^\d{4}-\d{2}-\d{2}$/.test(rt.planDateKey)) {
+    if (rt && rt.planDateKey && isValidIsoDate(rt.planDateKey)) {
       return startOnDate(cls, parseISODate(rt.planDateKey));
     }
     const refMs = (rt && rt.sessionStartedAt != null) ? rt.sessionStartedAt : Date.now();
     return nextScheduledStart(session, refMs);
   }
-  return +startDateFromHHMM(session.data.start);
+  const conf = session.data;
+  if (isValidIsoDate(conf.date)) return +startDateFromHHMM(conf.start, parseISODate(conf.date));
+  return +startDateFromHHMM(conf.start);
 }
 
 function sessionEndMs(session, rt = null) {
@@ -912,7 +1234,7 @@ function actualSessionStartMs(session, rt) {
   if (rt.sessionStartedAt != null) return rt.sessionStartedAt;
   if (rt.starts && rt.starts[0] != null) return rt.starts[0];
   if (rt.talkStarts && rt.talkStarts[0] != null) return rt.talkStarts[0];
-  return sessionHasSchedule(session) ? +startDateFromHHMM(session.data.start) : Date.now();
+  return sessionHasSchedule(session) ? scheduledStartMs(session, rt) : Date.now();
 }
 
 function actualSessionEndMs(session, rt) {
@@ -922,21 +1244,22 @@ function actualSessionEndMs(session, rt) {
 function nextScheduledStart(session, afterMs) {
   if (session.kind === 'conference') {
     if (!sessionHasSchedule(session)) return afterMs;
-    const todayStart = startOnDate(session.data, new Date(afterMs));
+    const conf = session.data;
+    if (isValidIsoDate(conf.date)) {
+      return +startDateFromHHMM(conf.start, parseISODate(conf.date));
+    }
+    const todayStart = startOnDate(conf, new Date(afterMs));
     if (todayStart + sessionDurationMin(session) * 60000 > afterMs) return todayStart;
     const tomorrow = new Date(afterMs);
     tomorrow.setDate(tomorrow.getDate() + 1);
-    return startOnDate(session.data, tomorrow);
+    return startOnDate(conf, tomorrow);
   }
   const cls = session.data;
-  for (let offset = 0; offset < 8; offset++) {
-    const day = new Date(afterMs);
-    day.setDate(day.getDate() + offset);
-    if (!classMeetsOn(cls, day)) continue;
-    const startMs = startOnDate(cls, day);
-    if (startMs + classDurationMinForDate(cls, isoDateKey(day)) * 60000 > afterMs) return startMs;
-  }
-  return startOnDate(cls, new Date(afterMs));
+  const found = findNextMeetingStart(cls, afterMs);
+  if (found != null) return found;
+  const bounds = classTermBounds(cls);
+  const fallbackDay = bounds.end ? parseISODate(bounds.end) : new Date(afterMs);
+  return startOnDate(cls, fallbackDay);
 }
 
 function relativeDayLabel(targetMs, nowMs) {
@@ -944,7 +1267,8 @@ function relativeDayLabel(targetMs, nowMs) {
   const diffDays = Math.round((startOfDay(targetMs) - startOfDay(nowMs)) / 86400000);
   if (diffDays <= 0) return '';
   if (diffDays === 1) return 'tomorrow ';
-  return `${DAY_NAMES[new Date(targetMs).getDay()]} `;
+  if (diffDays <= 6) return `${DAY_NAMES[new Date(targetMs).getDay()]} `;
+  return `${new Date(targetMs).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} `;
 }
 
 // Fits planned durations (ms) into a total budget (ms), honoring an explicit
@@ -1206,7 +1530,9 @@ function projectPresentationSchedule(session, rt, now) {
         subs[i] = null;
         cursor = Math.max(e, now);
       } else if (rt.phase === 'ready') {
-        const s = Math.max(cursor, now);
+        const s = (i === 0 && rt.sessionStartedAt == null && sessionHasSchedule(session))
+          ? Math.max(scheduledStartMs(session, rt), now)
+          : Math.max(cursor, now);
         const e = s + slotPlannedMs(session, i);
         win[i] = { s, e };
         subs[i] = { talkMs: slot.talkMin * 60000, qaMs: slot.qaMin * 60000 };
@@ -1272,8 +1598,14 @@ function pickDefaultSessionId() {
 }
 
 function currentSession() {
-  if (!config.classes.length && !config.conferences.length) return null;
+  const actClasses = sortedClasses();
+  if (!actClasses.length && !config.conferences.length) return null;
   let found = runtime.selected ? findSession(runtime.selected) : null;
+  // If selected class belongs to a different (archived) semester, switch to the active semester
+  const actSemId = activeSemester()?.id;
+  if (found && found.kind === 'class' && actSemId && found.data.semesterId && found.data.semesterId !== actSemId) {
+    found = null;
+  }
   if (!found) {
     runtime.selected = pickDefaultSessionId();
     saveRuntime();
@@ -1325,6 +1657,7 @@ function buildHistoryEntry(session, rt) {
       return {
         kind: 'activity',
         name: slot.name,
+        isBreak: !!slot.isBreak,
         plannedMin: slot.min || 0,
         fill: !!slot.fill,
         actualMs: (s != null && e != null) ? Math.max(0, e - s) : null,
@@ -1358,6 +1691,9 @@ function buildHistoryEntry(session, rt) {
 
   const schedStart = scheduledStartMs(session, rt);
   const schedEnd = schedStart + sessionDurationMin(session) * 60000;
+  const sem = session.kind === 'class'
+    ? semesterForClass(session.data)
+    : ((config.semesters || []).find((s) => s.id === session.data.semesterId) || activeSemester());
   return {
     id: uid(),
     sessionType: session.kind === 'conference'
@@ -1365,6 +1701,8 @@ function buildHistoryEntry(session, rt) {
       : (activePlanFor(session.data).mode === 'presentations' ? 'presentations' : 'class'),
     classId: session.id,
     className: session.data.name,
+    semesterId: sem ? sem.id : '',
+    semesterName: sem ? sem.name : '',
     scheduledStart: schedStart,
     scheduledEnd: schedEnd,
     actualStart: actualSessionStartMs(session, rt),
@@ -2097,6 +2435,10 @@ function buildDisplayPrefsEnvelope() {
     barStyle: resolvedBarStyle(),
     barSpeed: prefs.barSpeed || 'calm',
     barPalette: resolvedBarPalette().id,
+    classroomMood: resolvedMoodLevel(),
+    standbyAmbient: prefs.standbyAmbient || 'auto',
+    standbyMessage: prefs.standbyMessage !== false,
+    finalTenPulse: prefs.finalTenPulse !== false,
     phaseAura: prefs.phaseAura !== false,
     colorArc: prefs.colorArc !== false,
     dimFs: Boolean(prefs.dimFs),
@@ -2136,6 +2478,17 @@ function broadcastDisplayState(force = false) {
     .replace(/\b(?:has-planner|flash-warn|flash-over|is-dry-run)\b/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  const nextInfo = (rt.index >= 0 && !rt.done) ? nextUpcomingSlotInfo(slots, rt, rt.index) : null;
+  const showUpNextOnDisplay = Boolean(
+    nextInfo && (
+      rt.phase === 'ready'
+      || rt.phase === 'qa'
+      || (slot && slot.isBreak)
+    )
+  );
+  const upNextHTML = showUpNextOnDisplay
+    ? `<span class="up-next-kicker">Up next</span><strong>${esc(nextInfo.slot.name)}</strong>${nextInfo.slot.title ? `<span>— ${esc(nextInfo.slot.title)}</span>` : (nextInfo.slot.isBreak ? `<span>(${nextInfo.slot.min}m break)</span>` : '')}`
+    : '';
   const payload = {
     sessionName: session.data.name,
     sessionKind: session.kind,
@@ -2151,9 +2504,11 @@ function broadcastDisplayState(force = false) {
     rtPhase: rt.phase,
     rtDone: rt.done,
     graceSec: rt.graceEndAt ? Math.max(1, Math.ceil((rt.graceEndAt - now) / 1000)) : null,
+    slotKind: slot ? slot.kind : '',
     slotName: slot ? slot.name : '',
     slotTitle: slot ? (slot.title || '') : '',
     slotMeta: slot && slot.kind === 'presentation' ? `${slot.talkMin} min talk max · ${slot.qaMin} min Q&A max` : '',
+    upNextHTML,
     miniLabelHTML: $('#stage .mini-label')?.innerHTML || '',
     nowPillHTML: $('#stage .now-pill')?.innerHTML || '',
     doneHeroHTML: $('#stage .done-hero')?.innerHTML || '',
@@ -2161,6 +2516,8 @@ function broadcastDisplayState(force = false) {
     bigPrefix: bigEl?.dataset.lastBigPrefix || '',
     bigHTML: bigEl?.innerHTML || '',
     bigClass: bigEl?.className || 'big',
+    preHeroHTML: $('#stage .pre-term-hero')?.outerHTML || '',
+    standbyMoodHTML: buildDisplayStandbyMoodHTML(),
     segBarHTML: isPreviewingPlannerDate(session) ? null : ($('#stage .segbar-wrap')?.outerHTML || ''),
   };
   displayChannel.postMessage({
@@ -2257,6 +2614,16 @@ function renderDisplayMirror(msg) {
     prefs.barPalette = msg.barPalette;
     applyBarPaletteVars(resolvedBarPalette());
   }
+  if (msg.classroomMood && msg.classroomMood !== displayLastPrefs.classroomMood) {
+    displayLastPrefs.classroomMood = msg.classroomMood;
+    prefs.classroomMood = msg.classroomMood;
+  }
+  if (msg.standbyAmbient && msg.standbyAmbient !== displayLastPrefs.standbyAmbient) {
+    displayLastPrefs.standbyAmbient = msg.standbyAmbient;
+    prefs.standbyAmbient = msg.standbyAmbient;
+  }
+  if (typeof msg.standbyMessage === 'boolean') prefs.standbyMessage = msg.standbyMessage;
+  if (typeof msg.finalTenPulse === 'boolean') prefs.finalTenPulse = msg.finalTenPulse;
   if (typeof msg.phaseAura === 'boolean') {
     document.body.classList.toggle('no-aura', !msg.phaseAura);
   }
@@ -2299,7 +2666,9 @@ function renderDisplayMirror(msg) {
   updateFavicon(dispFavState);
 
   const viewMode = p.rtDone ? 'done' : (p.rtPhase === 'ready' ? 'ready' : (p.rtIndex === -1 ? 'pre' : 'activity'));
-  const structKey = `${viewMode}|${p.sessionKind}|${p.sessionName}|${p.slotTitle || ''}|${p.graceSec != null ? 'grace' : 'meta'}`;
+  displayLastViewMode = viewMode;
+  syncStandbyAmbientLoop();
+  const structKey = `${viewMode}|${p.sessionKind}|${p.sessionName}|${p.slotKind || ''}|${p.slotName || ''}|${p.slotTitle || ''}|${p.graceSec != null ? 'grace' : 'meta'}|${p.preHeroHTML ? 'term' : 'clock'}|${p.upNextHTML ? 'next' : 'nonext'}|${p.standbyMoodHTML ? 'mood' : 'nomood'}`;
   const existingCard = $('#stage .card');
 
   // Fast in-place patch when view structure is unchanged (no shader flicker, live rolling digits!)
@@ -2340,9 +2709,15 @@ function renderDisplayMirror(msg) {
       const wSub = existingCard.querySelector('.welcome-sub');
       const nextSub = p.slotMeta || 'Starting shortly…';
       if (wSub && wSub.textContent !== nextSub) wSub.textContent = nextSub;
+      const upNextEl = existingCard.querySelector('.up-next-cue');
+      if (upNextEl && p.upNextHTML && upNextEl.innerHTML !== p.upNextHTML) upNextEl.innerHTML = p.upNextHTML;
     } else {
       const miniEl = existingCard.querySelector('.mini-label');
       if (miniEl && miniEl.innerHTML !== p.miniLabelHTML) miniEl.innerHTML = p.miniLabelHTML;
+      const upNextEl = existingCard.querySelector('.up-next-cue');
+      if (upNextEl && p.upNextHTML && upNextEl.innerHTML !== p.upNextHTML) upNextEl.innerHTML = p.upNextHTML;
+      const moodWrapEl = existingCard.querySelector('.standby-mood-wrap');
+      if (moodWrapEl && p.standbyMoodHTML && moodWrapEl.innerHTML !== p.standbyMoodHTML) moodWrapEl.innerHTML = p.standbyMoodHTML;
       const bigEl = existingCard.querySelector('#disp-big');
       if (bigEl) {
         if (p.bigMs != null) {
@@ -2350,6 +2725,7 @@ function renderDisplayMirror(msg) {
           bigEl.classList.toggle('warn', /\bwarn\b/.test(p.bigClass));
           bigEl.classList.toggle('qa-tone', /\bqa-tone\b/.test(p.bigClass));
           bigEl.classList.toggle('paused', /\bpaused\b/.test(p.bigClass));
+          bigEl.classList.toggle('is-final-ten', /\bis-final-ten\b/.test(p.bigClass));
           renderBigDur(bigEl, p.bigMs, p.bigPrefix);
         } else {
           if (bigEl.className !== p.bigClass) bigEl.className = p.bigClass;
@@ -2399,12 +2775,13 @@ function renderDisplayMirror(msg) {
     // Clean Audience Welcome Slide — NEVER shows advisor's private intro notes!
     bodyHTML = `
       <div class="welcome-slide">
-        <div class="welcome-kicker">${p.sessionKind === 'conference' ? 'Senior Conference' : 'Up Next'}</div>
+        <div class="welcome-kicker">${p.sessionKind === 'conference' ? esc(p.sessionName) : 'Up Next'}</div>
         <div class="welcome-name">${esc(p.slotName)}</div>
         ${p.slotTitle ? `<div class="welcome-title">${esc(p.slotTitle)}</div>` : ''}
         ${p.graceSec != null
           ? `<div id="disp-grace" class="big" style="margin-top:1vmin">${p.graceSec}</div>`
           : `<div class="welcome-sub">${esc(p.slotMeta || 'Starting shortly…')}</div>`}
+        ${p.upNextHTML ? `<div class="up-next-cue">${p.upNextHTML}</div>` : ''}
       </div>`;
   } else if (p.rtIndex === -1) {
     bodyHTML = `
@@ -2412,21 +2789,29 @@ function renderDisplayMirror(msg) {
         <div class="mini-label">${p.miniLabelHTML}</div>
         <div class="counter-trio">
           <div class="trio-left"></div>
-          <div class="trio-mid"><div id="disp-big" class="${esc(p.bigClass)}"></div></div>
+          <div class="trio-mid">${p.preHeroHTML || `<div id="disp-big" class="${esc(p.bigClass)}"></div>`}</div>
           <div class="trio-right"></div>
         </div>
+        ${p.standbyMoodHTML ? `<div class="standby-mood-wrap">${p.standbyMoodHTML}</div>` : ''}
         ${mirrorSegBar}
       </div>`;
   } else {
+    const dispSpeakerHTML = p.slotKind === 'presentation'
+      ? `<div class="speaker-banner">
+           <div class="speaker-stage-name">${esc(p.slotName)}</div>
+           ${p.slotTitle ? `<div class="speaker-subline">${esc(p.slotTitle)}</div>` : ''}
+         </div>`
+      : '';
     bodyHTML = `
       <div class="activity">
         <div class="mini-label">${p.miniLabelHTML}</div>
-        ${p.slotTitle ? `<div class="speaker-subline">${esc(p.slotTitle)}</div>` : ''}
+        ${dispSpeakerHTML}
         <div class="counter-trio">
           <div class="trio-left"></div>
           <div class="trio-mid"><div id="disp-big" class="${esc(p.bigClass)}"></div></div>
           <div class="trio-right"></div>
         </div>
+        ${p.upNextHTML ? `<div class="up-next-cue">${p.upNextHTML}</div>` : ''}
         ${mirrorSegBar}
       </div>`;
   }
@@ -2467,11 +2852,33 @@ function renderDisplayMirror(msg) {
 
 /* ================= Rendering: Top Chips ================= */
 
+function updateConferencesButton() {
+  const btn = $('#btn-conferences');
+  if (!btn || IS_DISPLAY) return;
+  const active = currentSession();
+  const todayIso = isoDateKey();
+  const anyLive = config.conferences.some((c) => isConferenceLive(c));
+  const todayConfs = config.conferences.filter((c) => isValidIsoDate(c.date) && c.date === todayIso);
+  btn.classList.toggle('is-live', anyLive);
+  btn.classList.toggle('has-today', !anyLive && todayConfs.length > 0);
+  btn.classList.toggle('is-active', Boolean(active && active.kind === 'conference'));
+  btn.title = anyLive
+    ? 'Conferences (C) — conference running now'
+    : (todayConfs.length
+      ? `Conferences (C) — ${todayConfs.length} scheduled today`
+      : 'Conferences (C) — talks, defenses & symposiums');
+}
+
 function renderChips() {
   if (IS_DISPLAY) return;
   const nav = $('#class-chips');
   const active = currentSession();
   const today = new Date();
+  const sem = activeSemester();
+
+  const semPillHTML = (sem && config.semesters.length > 1)
+    ? `<button type="button" class="topbar-sem-pill" data-open-semesters="1" title="Active semester (${esc(sem.name)}) — click to switch or manage semesters">${ICO.calendar}<span>${esc(sem.name)}</span></button>`
+    : '';
 
   const classChips = sortedClasses().map((c) => {
     const rt = rtFor(c.id);
@@ -2486,18 +2893,22 @@ function renderChips() {
       </button>`;
   }).join('');
 
-  const confChips = config.conferences.map((conf) => {
-    const rt = rtFor(conf.id);
-    const isLive = rt.index >= 0 && !rt.done;
+  const confChips = visibleTopbarConferences(active).map((conf) => {
+    const isLive = isConferenceLive(conf);
+    const cst = conferenceStatus(conf);
+    const subText = conf.start
+      ? fmt12(conf.start)
+      : (cst.state === 'today' ? 'Today' : `${conf.talkMin}+${conf.qaMin}m`);
     return `
       <button class="chip chip-conf ${active && conf.id === active.id ? 'active' : ''}" data-session="${conf.id}">
         ${isLive ? '<span class="chip-live" title="Running now"></span>' : ''}
         ${ICO.gradCap}<span>${esc(conf.name)}</span>
-        ${conf.start ? `<span class="chip-time">${fmt12(conf.start)}</span>` : `<span class="chip-time">${conf.talkMin}+${conf.qaMin}m</span>`}
+        <span class="chip-time">${esc(subText)}</span>
       </button>`;
   }).join('');
 
-  nav.innerHTML = classChips + confChips;
+  nav.innerHTML = semPillHTML + classChips + confChips;
+  updateConferencesButton();
 }
 
 /* ================= Rendering: Segmented Progress Bar ================= */
@@ -2634,7 +3045,7 @@ function segBarHTML(session, rt) {
     </div>` : '';
 
   let timesHTML = '';
-  if (isClassPres) {
+  if (isClassPres || session.kind === 'conference') {
     const count = slots.length + (showBuffer ? 1 : 0);
     const timeSpans = [];
     for (let i = 0; i <= count; i++) {
@@ -2666,52 +3077,100 @@ function renderQuickPlannerHTML(session) {
   if (session.kind === 'conference') {
     const conf = session.data;
     const qaWarnLbl = conf.qaWarnSec === 0 ? 'Off' : (conf.qaWarnSec >= 60 ? `${Math.round(conf.qaWarnSec / 60)}m` : `${conf.qaWarnSec}s`);
-    const confTotalMin = conf.speakers.length * ((conf.talkMin || 0) + (conf.qaMin || 0));
-    let confBudgetText = `${conf.speakers.length} speaker${conf.speakers.length === 1 ? '' : 's'} · ${fmtDriftMin(confTotalMin)}`;
-    if (conf.start && /^\d{1,2}:\d{2}$/.test(conf.start)) {
-      const sMs = +startDateFromHHMM(conf.start);
-      confBudgetText = `${fmtHM(sMs)}–${fmtHM(sMs + confTotalMin * 60000)} · ${confBudgetText}`;
-    }
+    const counts = conferenceCounts(conf);
+    const confTotalMin = conferenceTotalMin(conf);
+    const hasStartClock = Boolean(conf.start && /^\d{1,2}:\d{2}$/.test(conf.start));
+    const baseStartMs = hasStartClock
+      ? +startDateFromHHMM(conf.start, isValidIsoDate(conf.date) ? parseISODate(conf.date) : new Date())
+      : null;
+    const countSummary = `${counts.speakers} speaker${counts.speakers === 1 ? '' : 's'}${counts.breaks ? ` · ${counts.breaks} break${counts.breaks === 1 ? '' : 's'}` : ''} · ${fmtDriftMin(confTotalMin)}`;
+    const confBudgetText = baseStartMs != null
+      ? `${fmtHM(baseStartMs)}–${fmtHM(baseStartMs + confTotalMin * 60000)} · ${countSummary}`
+      : countSummary;
+    const sems = Array.isArray(config.semesters) ? config.semesters : [];
+
+    // Compute per-row projected clock windows (or +offset when no start time set)
+    let rowCursorMin = 0;
+    const rowWindows = conf.speakers.map((sp) => {
+      const dur = conferenceItemDurMin(conf, sp);
+      const startOff = rowCursorMin;
+      rowCursorMin += dur;
+      if (baseStartMs != null) {
+        return `${fmtHM(baseStartMs + startOff * 60000)}–${fmtHM(baseStartMs + rowCursorMin * 60000)}`;
+      }
+      return `+${startOff}–${rowCursorMin}m`;
+    });
+
     return `
       <div class="planner" id="planner-drawer">
         <div class="planner-head">
           <div class="planner-head-left">
             ${ICO.gradCap}
-            <strong>${esc(conf.name)}</strong>
+            <input class="in conf-plan-title-in" data-pfield="conf-name" value="${esc(conf.name)}" placeholder="Conference name" aria-label="Conference name">
             <span class="planner-budget">${esc(confBudgetText)}</span>
           </div>
           <div class="planner-head-right">
+            <button type="button" class="btn xs ghost" data-paction="enter-preview" title="Full-screen safe dry run preview (F)">${ICO.preview}<span>Preview</span></button>
             <button id="btn-close-planner" class="btn xs accent-outline">Done</button>
           </div>
         </div>
 
-        <div class="pres-grid-4">
+        <div class="conf-plan-meta-grid">
           <div class="field-stack">
-            <label>Talk max (min)</label>
+            <label>Event date (optional)</label>
+            <input class="in" type="date" max="9999-12-31" data-pfield="conf-date" value="${esc(conf.date || '')}">
+          </div>
+          <div class="field-stack">
+            <label>Start time (optional)</label>
+            <input class="in" type="time" data-pfield="conf-start" value="${esc(conf.start || '')}">
+          </div>
+          <div class="field-stack">
+            <label>Default talk (min)</label>
             <input class="in" type="number" min="1" max="120" data-pfield="conf-talk" value="${conf.talkMin}">
           </div>
           <div class="field-stack">
-            <label>Q&amp;A max (min)</label>
+            <label>Default Q&amp;A (min)</label>
             <input class="in" type="number" min="0" max="60" data-pfield="conf-qa" value="${conf.qaMin}">
-          </div>
-          <div class="field-stack">
-            <label>Auto-start (optional)</label>
-            <input class="in" type="time" data-pfield="conf-start" value="${esc(conf.start || '')}">
           </div>
           <div class="field-stack">
             <label>Timed Intro (sec)</label>
             <input class="in" type="number" min="15" max="600" data-pfield="conf-intro-sec" value="${conf.introTimedSec}">
           </div>
+          ${sems.length > 1 ? `
+            <div class="field-stack">
+              <label>Semester</label>
+              <select class="in" data-pfield="conf-sem">
+                <option value="">Any semester</option>
+                ${sems.map((s) => `<option value="${s.id}" ${conf.semesterId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+              </select>
+            </div>` : ''}
         </div>
 
         <div class="planner-bar">
           <div class="planner-bar-actions">
-            <button class="btn xs" data-paction="add-sp">${ICO.plus}<span>Add speaker</span></button>
-            <button class="btn xs ghost planner-toggle-btn ${plannerSubpanel === 'options' ? 'is-open' : ''}" data-paction="toggle-panel" data-panel="options">
+            <button type="button" class="btn xs" data-paction="add-sp">${ICO.plus}<span>Speaker</span></button>
+            <button type="button" class="btn xs ghost" data-paction="add-conf-break">${ICO.coffee}<span>+ Break</span></button>
+            <button type="button" class="btn xs ghost planner-toggle-btn ${plannerSubpanel === 'paste' ? 'is-open' : ''}" data-paction="toggle-panel" data-panel="paste">
+              ${ICO.note}<span>Paste roster</span>
+            </button>
+            <button type="button" class="btn xs ghost planner-toggle-btn ${plannerSubpanel === 'options' ? 'is-open' : ''}" data-paction="toggle-panel" data-panel="options">
               ${ICO.sliders}<span>Signals &amp; Voice · ${conf.talkWarnMin}m / ${qaWarnLbl}</span>
             </button>
           </div>
         </div>
+
+        ${plannerSubpanel === 'paste' ? `
+          <div class="paste-box">
+            <textarea id="paste-groups-input" class="in" placeholder="One per line:&#10;Dr. Maya Patel — Autonomous Microgrids&#10;Break (10m)&#10;Alex Rivera — Neural Audio Coding"></textarea>
+            <div class="paste-box-foot">
+              <span class="unit">Supports <code>Name — Title</code> and <code>Break (10m)</code></span>
+              <div style="display:flex;gap:0.45rem;flex-wrap:wrap;justify-content:flex-end">
+                <button type="button" class="btn xs ghost" data-paction="toggle-panel" data-panel="paste">Cancel</button>
+                <button type="button" class="btn xs ghost" data-paction="apply-conf-paste-append">Append</button>
+                <button type="button" class="btn xs accent-outline" data-paction="apply-conf-paste">Replace lineup</button>
+              </div>
+            </div>
+          </div>` : ''}
 
         ${plannerSubpanel === 'options' ? `
           <div class="planner-subpanel">
@@ -2737,23 +3196,63 @@ function renderQuickPlannerHTML(session) {
             <div class="planner-checks">
               <label class="check"><input type="checkbox" data-pfield="conf-handoff" ${conf.handoffPause !== false ? 'checked' : ''}> Pause on Intro screen between speakers</label>
               <label class="check"><input type="checkbox" data-pfield="conf-roll" ${conf.rollUnusedToQa ? 'checked' : ''}> Roll unused talk time into Q&amp;A</label>
+              <label class="check"><input type="checkbox" data-pfield="conf-podium" ${conf.podiumCues !== false ? 'checked' : ''}> Podium traffic-light cues (green / amber / red)</label>
             </div>
           </div>` : ''}
 
         <div class="plan-rows plan-drag-list" data-drag-kind="speakers">
-          ${conf.speakers.map((sp, i) => `
-            <div class="group-edit-card plan-drag-item" data-sp="${sp.id}">
-              <div class="group-edit-head">
-                <button type="button" class="plan-drag-handle" title="Drag to reorder speaker (or Alt+↑/↓)" aria-label="Drag to reorder speaker">${ICO.grip}</button>
-                <span class="plan-tone-dot" data-tone="${i % 4}"></span>
-                <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Speaker name" title="Alt+↑/↓ reorders">
-                <input class="in" data-pfield="sp-title" value="${esc(sp.title)}" placeholder="Talk / thesis title (optional)" title="Alt+↑/↓ reorders">
-                <div class="row-btn-group">
-                  <button class="icon-btn del" data-paction="del-sp" ${conf.speakers.length <= 1 ? 'disabled' : ''} title="Remove speaker">${ICO.x}</button>
+          ${conf.speakers.map((sp, i) => {
+            if (sp.kind === 'break') {
+              return `
+                <div class="group-edit-card plan-drag-item conf-row-break" data-sp="${sp.id}">
+                  <div class="group-edit-head">
+                    <button type="button" class="plan-drag-handle" title="Drag to reorder (or Alt+↑/↓)" aria-label="Drag to reorder">${ICO.grip}</button>
+                    <span class="conf-break-tag">Break</span>
+                    <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Break label (e.g. Coffee Break)" title="Alt+↑/↓ reorders">
+                    <span class="plan-clock" title="Projected window">${esc(rowWindows[i])}</span>
+                    <span class="plan-min-stepper">
+                      <button type="button" class="plan-step-btn" data-paction="step-sp-break" data-delta="-1" title="Decrease 1m (Shift: −5m)" aria-label="Decrease break minutes">−</button>
+                      <input class="in plan-min" data-pfield="sp-break-min" type="number" min="1" max="180" value="${sp.durationMin || 10}">
+                      <span class="unit">m</span>
+                      <button type="button" class="plan-step-btn" data-paction="step-sp-break" data-delta="1" title="Increase 1m (Shift: +5m)" aria-label="Increase break minutes">+</button>
+                    </span>
+                    <div class="row-btn-group">
+                      <button type="button" class="icon-btn" data-paction="dup-sp" title="Duplicate break">${ICO.copy}</button>
+                      <button type="button" class="icon-btn del" data-paction="del-sp" ${conf.speakers.length <= 1 ? 'disabled' : ''} title="Remove break">${ICO.x}</button>
+                    </div>
+                  </div>
+                </div>`;
+            }
+            const hasOverride = sp.talkMin != null || sp.qaMin != null;
+            const effTalk = sp.talkMin != null ? sp.talkMin : conf.talkMin;
+            const effQa = sp.qaMin != null ? sp.qaMin : conf.qaMin;
+            const timingOpen = expandedSpeakerTimingIds.has(sp.id);
+            return `
+              <div class="group-edit-card plan-drag-item" data-sp="${sp.id}">
+                <div class="group-edit-head">
+                  <button type="button" class="plan-drag-handle" title="Drag to reorder speaker (or Alt+↑/↓)" aria-label="Drag to reorder speaker">${ICO.grip}</button>
+                  <span class="plan-tone-dot" data-tone="${i % 4}"></span>
+                  <input class="in" data-pfield="sp-name" value="${esc(sp.name)}" placeholder="Speaker name" title="Alt+↑/↓ reorders">
+                  <input class="in" data-pfield="sp-title" value="${esc(sp.title)}" placeholder="Talk / thesis title (optional)" title="Alt+↑/↓ reorders">
+                  <span class="plan-clock" title="Projected window">${esc(rowWindows[i])}</span>
+                  <button type="button" class="sp-time-pill ${hasOverride ? 'is-custom' : ''}" data-paction="toggle-sp-timing" title="Customize Talk / Q&amp;A minutes for this speaker">
+                    ${effTalk}+${effQa}m${hasOverride ? ' · custom' : ''}
+                  </button>
+                  <div class="row-btn-group">
+                    <button type="button" class="icon-btn" data-paction="dup-sp" title="Duplicate speaker">${ICO.copy}</button>
+                    <button type="button" class="icon-btn del" data-paction="del-sp" ${conf.speakers.length <= 1 ? 'disabled' : ''} title="Remove speaker">${ICO.x}</button>
+                  </div>
                 </div>
-              </div>
-              <textarea class="in group-notes-in" data-pfield="sp-notes" placeholder="Advisor intro notes (one bullet per line — hidden automatically once talk starts)">${esc(sp.notes)}</textarea>
-            </div>`).join('')}
+                ${timingOpen ? `
+                  <div class="sp-override-row">
+                    <span class="unit">Speaker timing override:</span>
+                    <label>Talk <input class="in" type="number" min="1" max="120" data-pfield="sp-talk" value="${sp.talkMin ?? ''}" placeholder="${conf.talkMin}"> m</label>
+                    <label>Q&amp;A <input class="in" type="number" min="0" max="60" data-pfield="sp-qa" value="${sp.qaMin ?? ''}" placeholder="${conf.qaMin}"> m</label>
+                    ${hasOverride ? `<button type="button" class="btn xs ghost" data-paction="clear-sp-timing">Use default (${conf.talkMin}+${conf.qaMin}m)</button>` : ''}
+                  </div>` : ''}
+                <textarea class="in group-notes-in" data-pfield="sp-notes" placeholder="Advisor intro notes (one bullet per line — hidden automatically once talk starts)">${esc(sp.notes)}</textarea>
+              </div>`;
+          }).join('')}
         </div>
       </div>`;
   }
@@ -2790,7 +3289,7 @@ function renderQuickPlannerHTML(session) {
       ${showPickedPill ? renderDatePill(plannerDateKey, true) : ''}
       <label class="date-pill date-picker-wrap" title="Pick another calendar date">
         ${ICO.calendar}
-        <input type="date" class="date-picker-input" data-pfield="pick-plan-date" value="${isDated ? plannerDateKey : ''}" aria-label="Pick a specific date">
+        <input type="date" class="date-picker-input" data-pfield="pick-plan-date" max="9999-12-31" value="${isDated ? plannerDateKey : ''}" aria-label="Pick a specific date">
       </label>
     </div>`;
 
@@ -3056,7 +3555,7 @@ function renderQuickPlannerHTML(session) {
               ${anyLinkedOverDates.length ? `<button class="btn xs accent-outline" data-paction="autofit-pres-all" title="Adjust Talk so every linked presentation day fits within ${classDur}m">Auto-fit all</button>` : ''}
               <label class="btn xs ghost sched-add-date" title="Add another presentation date from calendar">
                 ${ICO.plus}<span>Add date</span>
-                <input type="date" class="date-picker-input" data-pfield="sched-add-pres-date" value="" aria-label="Add presentation date">
+                <input type="date" class="date-picker-input" data-pfield="sched-add-pres-date" max="9999-12-31" value="" aria-label="Add presentation date">
               </label>
             </div>
           </div>
@@ -3303,6 +3802,8 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
   const slots = sessionSlots(session);
   const hasMultiple = slots.length > 1;
   const now = Date.now();
+  const audienceSafe = isConf ? !!session.data.audienceSafe : !!stageHideNotes;
+  const nextInfo = nextUpcomingSlotInfo(slots, rt, rt.index);
 
   // Active grace countdown (Walk-away Delay or Voice Cue triggered!)
   if (rt.graceEndAt && rt.graceEndAt > now) {
@@ -3319,91 +3820,138 @@ function renderIntroOrHandoffHTML(session, rt, slot) {
       </div>`;
   }
 
-  // Optional scheduled start note on Conference Intro screen
+  // Optional scheduled date / auto-start badge on Conference Intro screen
   let schedHTML = '';
-  if (isConf && sessionHasSchedule(session) && rt.index === 0) {
-    const target = nextScheduledStart(session, now);
-    if (target > now) {
-      schedHTML = `<span class="phase-pill">Auto-starts at ${fmt12(session.data.start)} · in <span id="intro-sched-rem">${fmtDur(target - now)}</span></span>`;
+  if (isConf && rt.index === 0) {
+    const cst = conferenceStatus(session.data, now);
+    if (cst.state === 'upcoming') {
+      const dateStr = parseISODate(cst.date).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+      const timeStr = sessionHasSchedule(session) ? ` · ${fmt12(session.data.start)}` : '';
+      schedHTML = `<span class="phase-pill">Starts ${esc(dateStr)}${esc(timeStr)} · in ${cst.diffDays} ${cst.diffDays === 1 ? 'day' : 'days'}</span>`;
+    } else if (cst.state === 'past') {
+      const dateStr = parseISODate(cst.date).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+      schedHTML = `<span class="phase-pill">Archived · ${esc(dateStr)}</span>`;
+    } else if (sessionHasSchedule(session)) {
+      const target = nextScheduledStart(session, now);
+      if (target > now) {
+        schedHTML = `<span class="phase-pill">Auto-starts at ${fmt12(session.data.start)} · in <span id="intro-sched-rem">${fmtDur(target - now)}</span></span>`;
+      }
     }
   }
 
+  const speakerPos = (() => {
+    const presList = slots.filter((s) => s.kind === 'presentation');
+    const idxInPres = presList.findIndex((s) => s.id === slot.id);
+    return presList.length > 1 && idxInPres >= 0 ? `Speaker ${idxInPres + 1} of ${presList.length}` : '';
+  })();
+
+  let notesBodyHTML = '';
+  if (inlineIntroEdit) {
+    notesBodyHTML = `
+      <div style="margin-top:0.7rem;display:flex;flex-direction:column;gap:0.45rem">
+        <input id="inline-spk-name" class="in" value="${esc(slot.name)}" placeholder="Speaker / Group name">
+        <input id="inline-spk-title" class="in" value="${esc(slot.title)}" placeholder="Presentation / thesis title">
+        <textarea id="inline-spk-notes" class="in group-notes-in" placeholder="Advisor intro notes (one bullet per line — disappears when talk starts)">${esc(slot.notes)}</textarea>
+      </div>`;
+  } else if (audienceSafe) {
+    notesBodyHTML = `
+      <div class="intro-audience-shield">
+        <span>${ICO.eyeOff} <strong>Audience-safe mode</strong> — private advisor notes hidden on this screen${notesLines.length ? ` (${notesLines.length} note${notesLines.length === 1 ? '' : 's'} ready)` : ''}</span>
+        <button type="button" id="btn-reveal-notes" class="btn xs ghost">Show notes</button>
+      </div>`;
+  } else if (notesLines.length) {
+    notesBodyHTML = `
+      <div class="intro-notes">
+        <ul>${notesLines.map((line) => `<li>${esc(line.replace(/^[•\-*]\s*/, ''))}</li>`).join('')}</ul>
+      </div>`;
+  } else {
+    notesBodyHTML = `<p class="muted" style="margin:0.6rem 0 0;font-size:0.86rem">Tap <strong>Notes</strong> to add advisor introduction bullets (automatically hidden on Pop-Out Display and when talk starts).</p>`;
+  }
+
   return `
-    <div class="intro-stage">
-      <div class="intro-card">
-        <div class="intro-top">
-          <div style="min-width:0;flex:1">
-            <div class="intro-kicker">${isConf ? 'Advisor Intro Stage' : 'Between-Group Handoff'} ${schedHTML}</div>
-            <div class="intro-speaker">${esc(slot.name)}</div>
-            ${slot.title ? `<div class="intro-title">${esc(slot.title)}</div>` : ''}
-            <div class="intro-meta">
-              ${slot.talkMin} min Talk max (signal @ ${slot.talkWarnMin}m) · ${slot.qaMin} min Q&amp;A max · ${slot.rollUnusedToQa ? 'Unused talk rolls into Q&A' : `Total cap ${slot.talkMin + slot.qaMin}m`}
+    <div class="intro-stage intro-stage-v2">
+      <div class="intro-main-grid">
+        <div class="intro-card intro-card-v2">
+          <div>
+            <div class="intro-top">
+              <div style="min-width:0;flex:1">
+                <div class="intro-kicker">
+                  ${isConf ? 'Advisor Intro Stage' : 'Between-Group Handoff'}${speakerPos ? ` · ${speakerPos}` : ''} ${schedHTML}
+                </div>
+                <div class="intro-speaker">${esc(slot.name)}</div>
+                ${slot.title ? `<div class="intro-title">${esc(slot.title)}</div>` : ''}
+                <div class="intro-meta">
+                  ${slot.talkMin}m Talk (signal @ ${slot.talkWarnMin}m) · ${slot.qaMin}m Q&amp;A · ${slot.rollUnusedToQa ? 'Unused rolls into Q&amp;A' : `Cap ${slot.talkMin + slot.qaMin}m`}
+                </div>
+              </div>
+              <div class="intro-head-tools">
+                ${notesLines.length && !audienceSafe ? '<span class="intro-popout-hint" title="Pop-out projector displays a clean Welcome Slide without your notes">Pop-out hides notes</span>' : ''}
+                <button type="button" id="btn-toggle-notes-privacy" class="btn xs ${audienceSafe ? 'accent-outline' : 'ghost'}" title="${audienceSafe ? 'Show private advisor notes on this screen' : 'Hide private advisor notes (safe when mirroring your laptop screen)'}">
+                  ${audienceSafe ? ICO.eyeOff : ICO.eye}<span>${audienceSafe ? 'Audience safe' : 'Hide notes'}</span>
+                </button>
+                <button type="button" id="btn-edit-intro" class="btn xs ghost">${inlineIntroEdit ? 'Done editing' : `${ICO.edit}<span>Notes</span>`}</button>
+              </div>
             </div>
+
+            ${notesBodyHTML}
           </div>
-          <div style="display:flex;gap:0.5rem;align-items:center">
-            <button id="btn-edit-intro" class="btn xs ghost">${inlineIntroEdit ? 'Done editing' : `${ICO.edit}<span>Notes</span>`}</button>
-          </div>
+
+          ${rt.introStartedAt ? `
+            <div class="intro-progress-wrap">
+              <span class="unit">Intro auto-rolling into talk</span>
+              <div class="intro-progress-track"><div class="intro-progress-fill" id="intro-prog-fill" style="width:0%"></div></div>
+              <span class="unit tabular" id="intro-prog-rem">—</span>
+              <button type="button" id="btn-stop-timed-intro" class="btn xs ghost">Stop</button>
+            </div>` : ''}
         </div>
 
-        ${inlineIntroEdit ? `
-          <div style="margin-top:0.85rem;display:flex;flex-direction:column;gap:0.5rem">
-            <input id="inline-spk-name" class="in" value="${esc(slot.name)}" placeholder="Speaker / Group name">
-            <input id="inline-spk-title" class="in" value="${esc(slot.title)}" placeholder="Presentation / thesis title">
-            <textarea id="inline-spk-notes" class="in group-notes-in" placeholder="Advisor intro notes (one bullet per line — disappears when talk starts)">${esc(slot.notes)}</textarea>
-          </div>` : (notesLines.length ? `
-          <div class="intro-notes">
-            <ul>${notesLines.map((line) => `<li>${esc(line.replace(/^[•\-*]\s*/, ''))}</li>`).join('')}</ul>
-          </div>` : `
-          <p class="muted" style="margin:0.75rem 0 0">Tap <strong>Notes</strong> if you want to read your speaker introduction right from this screen.</p>`)}
-
-        ${rt.introStartedAt ? `
-          <div class="intro-progress-wrap">
-            <span class="unit">Intro auto-rolling into talk</span>
-            <div class="intro-progress-track"><div class="intro-progress-fill" id="intro-prog-fill" style="width:0%"></div></div>
-            <span class="unit tabular" id="intro-prog-rem">—</span>
-            <button id="btn-stop-timed-intro" class="btn xs ghost">Stop</button>
-          </div>` : ''}
+        <div class="intro-cockpit-rail">
+          <div class="rail-action">
+            <button type="button" id="btn-start-talk-now" class="btn primary cta-circle" title="Start ${esc(slot.name)} (${slot.talkMin}m Talk) — Space" aria-label="Start talk">${ICO.playSm}</button>
+            <span class="rail-cap">Start ${slot.talkMin}m</span>
+          </div>
+          <div class="rail-action">
+            <button type="button" id="btn-back" class="btn back-circle" title="Previous (←)" aria-label="Back" ${rt.index > 0 ? '' : 'disabled'}>${ICO.back}</button>
+            <span class="rail-cap">Back</span>
+          </div>
+          ${hasMultiple ? `
+            <div class="rail-action">
+              <button type="button" id="btn-skip-slot" class="btn pause-circle" title="Skip absent presenter" aria-label="Skip presenter">${ICO.skipFwd}</button>
+              <span class="rail-cap">Skip</span>
+            </div>` : ''}
+        </div>
       </div>
 
-      <div class="autostart-dock">
-        <div class="autostart-row">
-          <span class="autostart-label">Hands-free auto-start (while introducing)</span>
-          <div class="autostart-btns">
-            <button class="btn small" data-delay="5">${ICO.clock}<span>5s delay</span></button>
-            <button class="btn small" data-delay="10">${ICO.clock}<span>10s delay</span></button>
-            <button class="btn small" data-delay="15">${ICO.clock}<span>15s delay</span></button>
-            <button id="btn-timed-intro" class="btn small">${ICO.clock}<span>Timed intro (${fmtDur(introTimedSec * 1000)})</span></button>
-            <button id="btn-voice-toggle" class="btn small ${voiceActive ? 'accent-outline' : ''}" ${SpeechRec ? '' : 'disabled title="Voice cue requires Chrome or Edge"'}>
-              ${ICO.mic}<span>${voiceActive ? 'Listening… (Stop)' : 'Voice cue'}</span>
-            </button>
+      <div class="autostart-bar">
+        <div class="autostart-bar-left">
+          <span class="autostart-label">Hands-free</span>
+          <div class="autostart-seg" role="group" aria-label="Walk-away start delay">
+            <button type="button" class="btn xs ghost" data-delay="5">5s</button>
+            <button type="button" class="btn xs ghost" data-delay="10">10s</button>
+            <button type="button" class="btn xs ghost" data-delay="15">15s</button>
           </div>
+          <button type="button" id="btn-timed-intro" class="btn xs ghost">${ICO.clock}<span>Timed ${fmtDur(introTimedSec * 1000)}</span></button>
+          <button type="button" id="btn-voice-toggle" class="btn xs ${voiceActive ? 'accent-outline' : 'ghost'}" ${SpeechRec ? '' : 'disabled title="Voice cue requires Chrome or Edge"'}>
+            ${ICO.mic}<span>${voiceActive ? 'Listening…' : 'Voice cue'}</span>
+          </button>
         </div>
-        <div class="autostart-row">
-          <label class="check" style="margin:0;font-size:0.84rem">
+        <div class="autostart-bar-left">
+          <label class="autostart-pill-toggle" title="${slot.rollUnusedToQa ? `Unused talk expands Q&A up to ${slot.talkMin + slot.qaMin}m total` : `Q&A capped at ${slot.qaMin}m max`}">
             <input type="checkbox" id="chk-inline-roll" ${slot.rollUnusedToQa ? 'checked' : ''}>
-            <span>Roll unused talk time into Q&amp;A</span>
+            <span>Roll unused → Q&amp;A</span>
           </label>
-          <span class="unit">${slot.rollUnusedToQa ? `Unused talk expands Q&A up to ${slot.talkMin + slot.qaMin}m total` : `Q&A capped at ${slot.qaMin}m max (overrun still shrinks Q&A)`}</span>
+          ${nextInfo ? `<span class="up-next-cue" style="margin:0"><span class="up-next-kicker">Next</span><strong>${esc(nextInfo.slot.name)}</strong></span>` : ''}
         </div>
-        ${voiceActive ? `
-          <div class="voice-status">
-            <span class="voice-dot"></span>
-            <span>Listening for: <strong>${esc(cuesText)}</strong></span>
-            <span class="voice-heard" id="voice-heard">${voiceLastHeard ? `"${esc(voiceLastHeard.slice(-48))}"` : ''}</span>
-          </div>` : (voiceError ? `<div class="sync-status error" style="margin:0">${esc(voiceError)}</div>` : '')}
       </div>
+
+      ${voiceActive ? `
+        <div class="voice-status">
+          <span class="voice-dot"></span>
+          <span>Listening for: <strong>${esc(cuesText)}</strong></span>
+          <span class="voice-heard" id="voice-heard">${voiceLastHeard ? `"${esc(voiceLastHeard.slice(-48))}"` : ''}</span>
+        </div>` : (voiceError ? `<div class="sync-status error" style="margin:0">${esc(voiceError)}</div>` : '')}
 
       ${segBarHTML(session, rt)}
-
-      <div class="act-foot">
-        <div class="adjust">
-          ${rt.index > 0 ? `<button id="btn-back" class="btn ghost">${ICO.back}<span>Back</span></button>` : ''}
-          ${hasMultiple ? `<button id="btn-skip-slot" class="btn ghost" title="Skip absent group or presenter"><span>Skip</span>${ICO.skipFwd}</button>` : ''}
-        </div>
-        <div class="foot-btns">
-          <button id="btn-start-talk-now" class="btn primary">${ICO.playSm}<span>Start ${esc(slot.name)} (${slot.talkMin}m)</span></button>
-        </div>
-      </div>
     </div>`;
 }
 
@@ -3432,9 +3980,9 @@ function renderStage() {
     stopVoiceListening();
   }
 
-  // If conference has never been started yet and has speakers, land straight on
+  // If conference has never been started yet and slot 0 is a speaker, land straight on
   // Speaker 1's Advisor Intro Stage so you can immediately read notes or auto-start!
-  if (isConf && rt.index === -1 && !rt.done && slots.length) {
+  if (isConf && rt.index === -1 && !rt.done && slots.length && slots[0].kind === 'presentation') {
     rt.index = 0;
     rt.phase = 'ready';
     saveRuntime();
@@ -3456,17 +4004,29 @@ function renderStage() {
 
   let previewDockHTML = '';
   if (dryRun) {
-    const pDates = previewNavDatesFor(session.data);
-    const pIdx = pDates.indexOf(previewMode.dateKey);
-    const pLabel = previewMode.dateKey === 'default' ? 'Default' : fmtShortISODate(previewMode.dateKey);
-    previewDockHTML = `
-      <div class="preview-dock" role="region" aria-label="Full-screen dry run controls">
-        <button id="btn-prev-preview-date" class="icon-btn" ${pIdx <= 0 ? 'disabled' : ''} title="Previous date">${ICO.back}</button>
-        <span class="preview-dock-label">Dry Run · ${esc(pLabel)}</span>
-        <button id="btn-next-preview-date" class="icon-btn" ${pIdx < 0 || pIdx >= pDates.length - 1 ? 'disabled' : ''} title="Next date">${ICO.forward}</button>
-        <button id="btn-exit-preview" class="btn xs accent-outline" title="Return to Edit Plan (Esc / E / F)">Edit</button>
-      </div>`;
+    if (session.kind === 'conference') {
+      previewDockHTML = `
+        <div class="preview-dock" role="region" aria-label="Full-screen dry run controls">
+          <span class="preview-dock-label">Dry Run · ${esc(session.data.name)}</span>
+          <button id="btn-exit-preview" class="btn xs accent-outline" title="Return to Edit Plan (Esc / E / F)">Edit</button>
+        </div>`;
+    } else {
+      const pDates = previewNavDatesFor(session.data);
+      const pIdx = pDates.indexOf(previewMode.dateKey);
+      const pLabel = previewMode.dateKey === 'default' ? 'Default' : fmtShortISODate(previewMode.dateKey);
+      previewDockHTML = `
+        <div class="preview-dock" role="region" aria-label="Full-screen dry run controls">
+          <button id="btn-prev-preview-date" class="icon-btn" ${pIdx <= 0 ? 'disabled' : ''} title="Previous date">${ICO.back}</button>
+          <span class="preview-dock-label">Dry Run · ${esc(pLabel)}</span>
+          <button id="btn-next-preview-date" class="icon-btn" ${pIdx < 0 || pIdx >= pDates.length - 1 ? 'disabled' : ''} title="Next date">${ICO.forward}</button>
+          <button id="btn-exit-preview" class="btn xs accent-outline" title="Return to Edit Plan (Esc / E / F)">Edit</button>
+        </div>`;
+    }
   }
+
+  const confDateBadge = (!dryRun && isConf && isValidIsoDate(session.data.date))
+    ? `<span class="date-plan-badge" title="Scheduled conference date">${esc(fmtShortISODate(session.data.date))}</span>`
+    : '';
 
   const head = `
     <div class="class-head">
@@ -3474,7 +4034,7 @@ function renderStage() {
         <div class="class-title">
           <h2 class="class-name" title="${esc(session.data.name)}">${esc(session.data.name)}</h2>
           <span class="class-window" id="class-window"></span>
-          ${hasActiveDateOverride ? `<span class="date-plan-badge" title="Using scheduled plan for ${esc(fmtShortISODate(activeDateKey))}">${esc(fmtShortISODate(activeDateKey))} plan</span>` : ''}
+          ${hasActiveDateOverride ? `<span class="date-plan-badge" title="Using scheduled plan for ${esc(fmtShortISODate(activeDateKey))}">${esc(fmtShortISODate(activeDateKey))} plan</span>` : confDateBadge}
         </div>
         <div class="class-drift" id="drift"></div>
       </div>
@@ -3496,6 +4056,9 @@ function renderStage() {
           </span>` : ''}
       </div>
       <div class="head-actions">
+        ${resolvedMoodLevel() !== 'off' && (rt.index >= 0 || rt.done)
+          ? `<button type="button" id="btn-kudos" class="icon-btn bordered" title="Send classroom kudos sparkle (K)" aria-label="Celebrate kudos">${ICO.sparkles}</button>`
+          : ''}
         ${dryRun
           ? previewDockHTML
           : `<button id="btn-quick-plan" class="btn small ${showingPlanner ? 'accent-outline' : 'ghost'}" title="Edit Plan (E)">${ICO.edit}<span>Plan</span></button>`}
@@ -3503,13 +4066,18 @@ function renderStage() {
       </div>
     </div>`;
 
-  // Speaker roster quick-jump pills on Senior Conferences
+  // Speaker & break roster quick-jump pills on Conferences with live projected start times
+  const confProj = isConf && slots.length > 1 ? projectPresentationSchedule(session, rt, Date.now()) : null;
   const rosterHTML = isConf && slots.length > 1 ? `
     <div class="roster-strip">
-      ${slots.map((sp, i) => `
-        <button class="roster-pill ${rt.index === i && !rt.done ? 'active' : ''} ${rt.skipped[i] ? 'skipped' : ''} ${(rt.qaEnds[i] || rt.done) ? 'done' : ''}" data-jump-speaker="${i}">
-          ${i + 1}. ${esc(sp.name)}
-        </button>`).join('')}
+      ${slots.map((sp, i) => {
+        const isDoneSlot = Boolean(rt.done || (sp.kind === 'presentation' ? rt.qaEnds[i] : rt.ends[i]) || i < rt.index);
+        const tStart = confProj && confProj.win[i] ? fmtHM(confProj.win[i].s) : '';
+        return `
+          <button class="roster-pill ${rt.index === i && !rt.done ? 'active' : ''} ${rt.skipped[i] ? 'skipped' : ''} ${isDoneSlot ? 'done' : ''} ${sp.isBreak ? 'is-break' : ''}" data-jump-speaker="${i}">
+            ${sp.isBreak ? `${ICO.coffee} ${esc(sp.name)}` : `${i + 1}. ${esc(sp.name)}`}${tStart ? `<span class="roster-pill-time">${esc(tStart)}</span>` : ''}
+          </button>`;
+      }).join('')}
     </div>` : '';
 
   let body = '';
@@ -3532,8 +4100,17 @@ function renderStage() {
       if (slot.kind === 'presentation') {
         const tMs = (rt.talkStarts[i] != null && rt.talkEnds[i] != null) ? Math.max(0, rt.talkEnds[i] - rt.talkStarts[i]) : null;
         const qMs = (rt.qaStarts[i] != null && rt.qaEnds[i] != null) ? Math.max(0, rt.qaEnds[i] - rt.qaStarts[i]) : null;
-        const val = [tMs != null ? `Talk ${fmtDur(tMs)}` : '', qMs != null ? `Q&A ${fmtDur(qMs)}` : ''].filter(Boolean).join(' · ') || 'Done';
-        return `<div class="done-item"><span class="done-item-name">${esc(slot.name)}</span><span class="done-item-val">${val}</span></div>`;
+        let deltaHTML = '';
+        if (tMs != null) {
+          const talkDeltaMin = Math.round((tMs - slot.talkMin * 60000) / 60000);
+          if (Math.abs(talkDeltaMin) >= 1) {
+            deltaHTML = `<span class="done-item-delta ${talkDeltaMin > 0 ? 'over' : 'under'}">${talkDeltaMin > 0 ? `+${talkDeltaMin}m` : `${talkDeltaMin}m`}</span>`;
+          }
+        }
+        const talkPart = tMs != null ? `Talk ${fmtDur(tMs)} / ${slot.talkMin}m${deltaHTML}` : '';
+        const qaPart = qMs != null ? `Q&amp;A ${fmtDur(qMs)} / ${slot.qaMin}m` : '';
+        const val = [talkPart, qaPart].filter(Boolean).join(' · ') || 'Done';
+        return `<div class="done-item"><span class="done-item-name">${esc(slot.name)}${slot.title ? `<span class="done-item-sub">${esc(slot.title)}</span>` : ''}</span><span class="done-item-val">${val}</span></div>`;
       }
       const s = rt.starts[i];
       const e = rt.ends[i] ?? (i === slots.length - 1 ? endMs : rt.starts[i + 1]);
@@ -3541,11 +4118,18 @@ function renderStage() {
       return `<div class="done-item"><span class="done-item-name">${esc(slot.name)}</span><span class="done-item-val">${aMs != null ? fmtDur(aMs) : `${slot.min}m`}</span></div>`;
     }).join('');
 
+    const dryRunDoneLabel = session.kind === 'conference'
+      ? `Dry Run Complete · ${esc(session.data.name)}`
+      : `Dry Run Complete · ${esc(previewMode.dateKey === 'default' ? 'Default' : fmtShortISODate(previewMode.dateKey))}`;
+
+    const doneSignOff = (!dryRun && resolvedMoodLevel() !== 'off') ? computeDoneSignOff(session) : '';
+
     body = `
       <div class="done">
         <div class="done-hero">
           <div class="done-mark">${ICO.check}</div>
-          <div class="done-text">${dryRun ? `Dry Run Complete · ${esc(previewMode.dateKey === 'default' ? 'Default' : fmtShortISODate(previewMode.dateKey))}` : `${esc(session.data.name)} Complete`}</div>
+          <div class="done-text">${dryRun ? dryRunDoneLabel : `${esc(session.data.name)} Complete`}</div>
+          ${doneSignOff ? `<div class="done-signoff">${esc(doneSignOff)}</div>` : ''}
           <div class="done-meta">
             <span class="done-pill">${fmt12Date(new Date(startMs))} – ${fmt12Date(new Date(endMs))}</span>
             <span class="done-pill">Total ${fmtDur(elapsedTotalMs)}</span>
@@ -3563,23 +4147,75 @@ function renderStage() {
       </div>`;
   } else if (rt.index === -1) {
     const nowMs = Date.now();
-    const dayLabel = relativeDayLabel(nextScheduledStart(session, nowMs), nowMs);
     const previewDateTitle = previewMode.dateKey === 'default' ? 'Default plan' : fmtShortISODate(previewMode.dateKey);
-    const preLabel = dryRun
-      ? `Preview · ${esc(previewDateTitle)} · Click Start for safe dry run`
-      : `Starts ${dayLabel}in`;
+    const termSt = (!dryRun && session.kind === 'class') ? classTermStatus(session.data, nowMs) : null;
+    const isFarOff = Boolean(termSt && termSt.phase !== 'ended' && termSt.nextMs != null && (termSt.nextMs - nowMs) > 72 * 3600000);
+
+    let preLabel = '';
+    let preMidHTML = '<div class="big" id="pre-remaining">—</div>';
+
+    if (dryRun) {
+      preLabel = `Preview · ${esc(previewDateTitle)} · Click Start for safe dry run`;
+    } else if (termSt && termSt.phase === 'ended') {
+      const semName = termSt.bounds.sem ? termSt.bounds.sem.name : 'Semester';
+      const endedStr = termSt.bounds.end
+        ? parseISODate(termSt.bounds.end).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+        : '';
+      const loggedCount = termSt.bounds.sem
+        ? historyLog.filter((h) => historyEntryMatchesSemester(h, termSt.bounds.sem.id)).length
+        : 0;
+      preLabel = `<span class="term-pill is-ended">${esc(semName)} · Complete</span>`;
+      preMidHTML = `
+        <div class="pre-term-hero">
+          <div class="pre-term-days" style="font-size:clamp(2.1rem,5.2vw,4.2rem)">Semester Complete</div>
+          <div class="pre-term-sub">
+            ${endedStr ? `Ended <strong>${esc(endedStr)}</strong> · ` : ''}${loggedCount ? `${loggedCount} class${loggedCount === 1 ? '' : 'es'} logged · ` : ''}Auto-start paused
+          </div>
+          <div class="pre-term-actions">
+            <button type="button" id="btn-term-history" class="btn small">Run History</button>
+            <button type="button" id="btn-term-new-sem" class="btn small accent-outline">+ New semester</button>
+          </div>
+        </div>`;
+    } else if (isFarOff) {
+      const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return +d; };
+      const diffDays = Math.max(1, Math.round((startOfDay(termSt.nextMs) - startOfDay(nowMs)) / 86400000));
+      const nextDateStr = new Date(termSt.nextMs).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+      const semName = termSt.bounds.sem ? termSt.bounds.sem.name : '';
+      preLabel = termSt.phase === 'break'
+        ? `<span class="term-pill is-break">${esc(termSt.breakObj.name)}</span>`
+        : `<span class="term-pill">${esc(semName || 'Upcoming')} · Starts soon</span>`;
+      preMidHTML = `
+        <div class="pre-term-hero">
+          <div class="pre-term-days">${diffDays}<span class="pre-term-unit">${diffDays === 1 ? 'day' : 'days'}</span></div>
+          <div class="pre-term-sub">${termSt.phase === 'break' ? 'Resumes' : 'First class'} <strong>${esc(nextDateStr)}</strong> · ${esc(fmt12(session.data.start))}</div>
+        </div>`;
+    } else {
+      const dayLabel = relativeDayLabel(nextScheduledStart(session, nowMs), nowMs);
+      const badgeHTML = termSt && termSt.phase === 'break'
+        ? `<span class="term-pill is-break">${esc(termSt.breakObj.name)}</span>`
+        : (termSt && termSt.weekNum != null
+          ? `<span class="term-pill">Week ${termSt.weekNum}${termSt.totalWeeks ? ` of ${termSt.totalWeeks}` : ''}</span>`
+          : '');
+      const verb = termSt && termSt.phase === 'break' ? 'Resumes' : 'Starts';
+      preLabel = `${badgeHTML}<span>${verb} ${dayLabel}in</span>`;
+    }
+
+    const standbyMoodBlockHTML = (!dryRun && !(termSt && termSt.phase === 'ended'))
+      ? renderStandbyMoodHTML(session, termSt, nowMs)
+      : '';
+
     body = `
       <div class="pre">
         <div class="mini-label">${preLabel}</div>
         <div class="counter-trio">
           <div class="trio-left"></div>
           <div class="trio-mid">
-            <div class="big" id="pre-remaining">—</div>
+            ${preMidHTML}
           </div>
           <div class="trio-right">
             <div class="rail-stack nav-stack">
               <div class="rail-action">
-                <button id="btn-start-now" class="btn primary cta-circle" title="Start now (Space / P)" aria-label="Start now" ${slots.length ? '' : 'disabled'}>${ICO.forward}</button>
+                <button id="btn-start-now" class="btn primary cta-circle" title="${termSt && termSt.phase === 'ended' ? 'Start makeup / review session (Space / P)' : 'Start now (Space / P)'}" aria-label="Start now" ${slots.length ? '' : 'disabled'}>${ICO.forward}</button>
                 <span class="rail-cap">Start</span>
               </div>
               <div class="rail-action">
@@ -3593,6 +4229,7 @@ function renderStage() {
             </div>
           </div>
         </div>
+        ${standbyMoodBlockHTML}
         ${segBarHTML(session, rt)}
         ${slots.length ? '' : '<p class="muted">No activities yet — tap <strong>Plan</strong> above to add some.</p>'}
       </div>`;
@@ -3622,10 +4259,19 @@ function renderStage() {
         ctaCap = 'Next';
       }
 
+      const nextStageInfo = (isConf || (isPres && rt.phase === 'qa'))
+        ? nextUpcomingSlotInfo(slots, rt, rt.index)
+        : null;
+      const showStageUpNext = Boolean(nextStageInfo && (rt.phase === 'qa' || slot.isBreak));
+
       body = `
         <div class="activity">
           <div class="mini-label" id="active-mini-label"></div>
-          ${isPres && slot.title ? `<div class="speaker-subline" title="${esc(slot.title)}">${esc(slot.title)}</div>` : ''}
+          ${isPres ? `
+            <div class="speaker-banner">
+              <div class="speaker-stage-name">${esc(slot.name)}</div>
+              ${slot.title ? `<div class="speaker-subline" title="${esc(slot.title)}">${esc(slot.title)}</div>` : ''}
+            </div>` : ''}
           <div class="counter-trio">
             <div class="trio-left">
               <div class="rail-stack adjust-stack">
@@ -3654,6 +4300,7 @@ function renderStage() {
               </div>
             </div>
           </div>
+          ${showStageUpNext ? `<div class="up-next-cue"><span class="up-next-kicker">Up next</span><strong>${esc(nextStageInfo.slot.name)}</strong>${nextStageInfo.slot.title ? `<span>— ${esc(nextStageInfo.slot.title)}</span>` : (nextStageInfo.slot.isBreak ? `<span>(${nextStageInfo.slot.min}m break)</span>` : '')}</div>` : ''}
           ${segBarHTML(session, rt)}
         </div>`;
     }
@@ -3678,7 +4325,56 @@ function renderStage() {
   $('#btn-pause')?.addEventListener('click', togglePause);
   $('#btn-back')?.addEventListener('click', prevStep);
   $('#btn-done-history')?.addEventListener('click', openHistory);
+  $('#btn-term-history')?.addEventListener('click', openHistory);
+  $('#btn-term-new-sem')?.addEventListener('click', () => {
+    creatingSemester = true;
+    pendingFocusSetupSel = '#new-sem-name';
+    openSettings({ tab: 'schedule' });
+  });
   $('#btn-start-now')?.addEventListener('click', startSessionNow);
+  $('#btn-kudos')?.addEventListener('click', () => triggerKudos());
+  $('#btn-next-fact')?.addEventListener('click', () => {
+    if (session.kind !== 'class') return;
+    factShuffleOffset[session.id] = (factShuffleOffset[session.id] || 0) + 1;
+    renderStage();
+    broadcastDisplayState(true);
+  });
+  $('#btn-open-class-facts')?.addEventListener('click', () => {
+    if (session.kind !== 'class') return;
+    expandedClassFactIds.add(session.id);
+    openSettings({ tab: 'schedule' });
+    setTimeout(() => {
+      const el = $(`#classes-list .class-card[data-class="${session.id}"] .class-facts-panel`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+  });
+  $('#btn-edit-welcome')?.addEventListener('click', () => {
+    editingWelcomeNote = true;
+    renderStage();
+    setTimeout(() => { const el = $('#standby-welcome-in'); if (el) { el.focus(); el.select(); } }, 20);
+  });
+  const saveWelcomeNote = (rawVal) => {
+    if (session.kind === 'class') {
+      session.data.welcomeNote = String(rawVal || '').trim();
+      editingWelcomeNote = false;
+      markConfigChanged();
+      renderStage();
+      broadcastDisplayState(true);
+    }
+  };
+  $('#btn-save-welcome')?.addEventListener('click', () => saveWelcomeNote($('#standby-welcome-in')?.value));
+  $('#btn-clear-welcome')?.addEventListener('click', () => saveWelcomeNote(''));
+  $('#standby-welcome-in')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveWelcomeNote(e.target.value);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      editingWelcomeNote = false;
+      renderStage();
+    }
+  });
+  syncStandbyAmbientLoop();
   $('#btn-restart')?.addEventListener('click', (e) => {
     e.stopPropagation();
     restartSession();
@@ -3699,8 +4395,27 @@ function renderStage() {
   $('#btn-skip-slot')?.addEventListener('click', skipCurrentSlot);
   $('#btn-edit-intro')?.addEventListener('click', () => {
     inlineIntroEdit = !inlineIntroEdit;
+    if (inlineIntroEdit && isConf && session.data.audienceSafe) {
+      session.data.audienceSafe = false;
+      markConfigChanged();
+    } else if (inlineIntroEdit && !isConf && stageHideNotes) {
+      stageHideNotes = false;
+    }
     renderStage();
   });
+  const toggleNotesPrivacy = () => {
+    if (isConf) {
+      session.data.audienceSafe = !session.data.audienceSafe;
+      inlineIntroEdit = false;
+      markConfigChanged();
+    } else {
+      stageHideNotes = !stageHideNotes;
+      inlineIntroEdit = false;
+    }
+    renderStage();
+  };
+  $('#btn-toggle-notes-privacy')?.addEventListener('click', toggleNotesPrivacy);
+  $('#btn-reveal-notes')?.addEventListener('click', toggleNotesPrivacy);
   $('#btn-timed-intro')?.addEventListener('click', startTimedIntro);
   $('#btn-stop-timed-intro')?.addEventListener('click', stopTimedIntro);
   $('#btn-voice-toggle')?.addEventListener('click', () => {
@@ -3764,6 +4479,12 @@ function renderStage() {
     plannerEl.addEventListener('change', handlePlannerChange);
     plannerEl.addEventListener('input', handlePlannerInput);
     plannerEl.addEventListener('keydown', handlePlannerKeydown);
+    plannerEl.addEventListener('focusout', (e) => {
+      const dateIn = e.target.closest('input[type="date"][data-pfield="conf-date"]');
+      if (dateIn && session.kind === 'conference' && dateIn.value && !isValidIsoDate(dateIn.value)) {
+        dateIn.value = session.data.date || '';
+      }
+    });
     // Keep empty-row suggestion chips clickable before input blur hides the tray
     plannerEl.addEventListener('mousedown', (e) => {
       if (e.target.closest('.plan-suggest-chip')) e.preventDefault();
@@ -4143,13 +4864,75 @@ function handlePlannerClick(e) {
     const conf = session.data;
     const spEl = btn.closest('[data-sp]');
     const spId = spEl && spEl.dataset.sp;
+    const spObj = spId ? conf.speakers.find((s) => s.id === spId) : null;
     if (action === 'add-sp') {
-      const sp = { id: uid(), name: `Presenter ${conf.speakers.length + 1}`, title: '', notes: '' };
+      const count = conferenceCounts(conf).speakers + 1;
+      const sp = { id: uid(), kind: 'speaker', name: `Presenter ${count}`, title: '', notes: '', talkMin: null, qaMin: null };
       conf.speakers.push(sp);
       pendingFocusPlannerSel = `[data-sp="${sp.id}"] [data-pfield="sp-name"]`;
+    } else if (action === 'add-conf-break') {
+      const br = { id: uid(), kind: 'break', name: 'Coffee Break', durationMin: 10, title: '', notes: '' };
+      conf.speakers.push(br);
+      pendingFocusPlannerSel = `[data-sp="${br.id}"] [data-pfield="sp-name"]`;
+    } else if (action === 'dup-sp' && spObj) {
+      const idx = conf.speakers.findIndex((s) => s.id === spId);
+      const copy = { ...JSON.parse(JSON.stringify(spObj)), id: uid() };
+      conf.speakers.splice(idx + 1, 0, copy);
+      pendingFocusPlannerSel = `[data-sp="${copy.id}"] [data-pfield="sp-name"]`;
+    } else if (action === 'toggle-sp-timing' && spId) {
+      if (expandedSpeakerTimingIds.has(spId)) expandedSpeakerTimingIds.delete(spId);
+      else expandedSpeakerTimingIds.add(spId);
+      renderStage();
+      return;
+    } else if (action === 'clear-sp-timing' && spObj) {
+      spObj.talkMin = null;
+      spObj.qaMin = null;
+      expandedSpeakerTimingIds.delete(spObj.id);
+    } else if (action === 'step-sp-break' && spObj && spObj.kind === 'break') {
+      const delta = (Number(btn.dataset.delta) || 0) * (e.shiftKey ? 5 : 1);
+      spObj.durationMin = Math.max(1, Math.min(180, (spObj.durationMin || 10) + delta));
+    } else if ((action === 'apply-conf-paste' || action === 'apply-conf-paste-append')) {
+      const ta = $('#paste-groups-input');
+      const lines = (ta ? ta.value : '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (!lines.length) return;
+      pushPlannerUndo(session, action === 'apply-conf-paste-append' ? 'append conference roster' : 'paste conference roster');
+      const oldByName = new Map();
+      conf.speakers.forEach((s) => {
+        const k = (s.name || '').trim().toLowerCase();
+        if (k && !oldByName.has(k)) oldByName.set(k, s);
+      });
+      const parsed = lines.map((line) => {
+        const breakMatch = /^(break|intermission|coffee\s*break|lunch\s*break|transition|recess)(?:\s*[:—–-]\s*|\s+)(?:\(?(\d+)\s*(?:m|min|mins|minutes)?\)?)?$/i.exec(line)
+          || /^(.+?\bbreak\b.*?)\s*\((\d+)\s*(?:m|min|mins)?\)$/i.exec(line);
+        if (breakMatch) {
+          const bName = breakMatch[1].trim();
+          const bMin = Math.max(1, Math.min(180, Number(breakMatch[2]) || 10));
+          return { id: uid(), kind: 'break', name: bName || 'Break', durationMin: bMin, title: '', notes: '' };
+        }
+        const sep = line.split(/\s+[—–-]\s+|\s*\|\s*|\t+/);
+        const name = (sep[0] || line).trim();
+        const title = sep.slice(1).join(' — ').trim();
+        const prev = oldByName.get(name.toLowerCase());
+        return {
+          id: uid(),
+          kind: 'speaker',
+          name,
+          title: title || (prev && prev.kind !== 'break' ? prev.title : ''),
+          notes: (prev && prev.kind !== 'break') ? prev.notes : '',
+          talkMin: (prev && prev.kind !== 'break') ? (prev.talkMin ?? null) : null,
+          qaMin: (prev && prev.kind !== 'break') ? (prev.qaMin ?? null) : null,
+        };
+      });
+      if (action === 'apply-conf-paste-append') conf.speakers.push(...parsed);
+      else conf.speakers = parsed;
+      plannerSubpanel = null;
+      refreshAfterConfigChange();
+      showToast(`${action === 'apply-conf-paste-append' ? 'Added' : 'Loaded'} ${parsed.length} item${parsed.length === 1 ? '' : 's'}`);
+      return;
     } else if (action === 'del-sp' && spId && conf.speakers.length > 1) {
       const removed = conf.speakers.find((s) => s.id === spId);
       pushPlannerUndo(session, `remove ${removed ? removed.name : 'speaker'}`);
+      expandedSpeakerTimingIds.delete(spId);
       conf.speakers = conf.speakers.filter((s) => s.id !== spId);
       refreshAfterConfigChange();
       showUndoToast(`Removed ${removed ? removed.name : 'speaker'}`);
@@ -4844,13 +5627,14 @@ function handlePlannerChange(e) {
   const field = input.dataset.pfield;
 
   if (field === 'pick-plan-date') {
-    plannerDateKey = input.value && /^\d{4}-\d{2}-\d{2}$/.test(input.value) ? input.value : 'default';
+    if (input.value && !isValidIsoDate(input.value)) return;
+    plannerDateKey = input.value ? input.value : 'default';
     renderStage();
     return;
   }
   if (field === 'sched-add-pres-date' && session.kind === 'class') {
     const dk = input.value;
-    if (dk && /^\d{4}-\d{2}-\d{2}$/.test(dk)) {
+    if (isValidIsoDate(dk)) {
       ensureDatedPresentationPlan(session.data, dk);
       plannerDateKey = dk;
       showToast(`Added presentations on ${fmtShortISODate(dk)}`);
@@ -4873,7 +5657,28 @@ function handlePlannerChange(e) {
     const conf = session.data;
     const spEl = input.closest('[data-sp]');
     const sp = spEl && conf.speakers.find((s) => s.id === spEl.dataset.sp);
-    if (field === 'conf-talk') conf.talkMin = Math.max(1, Math.round(Number(input.value) || 1));
+    if (field === 'conf-date') {
+      // Guard partial years while typing (e.g. "0002-04-16") and avoid rebuilding DOM mid-edit!
+      if (input.value && !isValidIsoDate(input.value)) return;
+      conf.date = input.value || '';
+      markConfigChanged();
+      renderChips();
+      const titleRow = $('#stage .class-title');
+      if (titleRow) {
+        const curBadge = titleRow.querySelector('.date-plan-badge');
+        if (conf.date) {
+          if (curBadge) curBadge.textContent = fmtShortISODate(conf.date);
+          else titleRow.insertAdjacentHTML('beforeend', `<span class="date-plan-badge" title="Scheduled conference date">${esc(fmtShortISODate(conf.date))}</span>`);
+        } else if (curBadge) {
+          curBadge.remove();
+        }
+      }
+      if (!$('#conferences-overlay')?.classList.contains('hidden')) renderConferencesModal();
+      return;
+    }
+    if (field === 'conf-name') conf.name = input.value.trim() || 'Senior Conference';
+    else if (field === 'conf-sem') conf.semesterId = input.value || '';
+    else if (field === 'conf-talk') conf.talkMin = Math.max(1, Math.round(Number(input.value) || 1));
     else if (field === 'conf-qa') conf.qaMin = Math.max(0, Math.round(Number(input.value) || 0));
     else if (field === 'conf-talk-warn') conf.talkWarnMin = Math.max(0, Math.round(Number(input.value) || 0));
     else if (field === 'conf-qa-warn') conf.qaWarnSec = Math.max(0, Math.round(Number(input.value) || 0));
@@ -4882,10 +5687,19 @@ function handlePlannerChange(e) {
     else if (field === 'conf-cues') conf.voiceCues = input.value;
     else if (field === 'conf-handoff') conf.handoffPause = input.checked;
     else if (field === 'conf-roll') conf.rollUnusedToQa = input.checked;
-    else if (field === 'sp-name' && sp) sp.name = input.value.trim() || 'Presenter';
+    else if (field === 'conf-podium') conf.podiumCues = input.checked;
+    else if (field === 'sp-name' && sp) sp.name = input.value.trim() || (sp.kind === 'break' ? 'Break' : 'Presenter');
     else if (field === 'sp-title' && sp) sp.title = input.value.trim();
     else if (field === 'sp-notes' && sp) sp.notes = input.value;
-    else return;
+    else if (field === 'sp-break-min' && sp && sp.kind === 'break') {
+      sp.durationMin = Math.max(1, Math.min(180, Math.round(Number(input.value) || 10)));
+    } else if (field === 'sp-talk' && sp && sp.kind !== 'break') {
+      const raw = input.value.trim();
+      sp.talkMin = raw === '' ? null : Math.max(1, Math.min(120, Math.round(Number(raw) || 1)));
+    } else if (field === 'sp-qa' && sp && sp.kind !== 'break') {
+      const raw = input.value.trim();
+      sp.qaMin = raw === '' ? null : Math.max(0, Math.min(60, Math.round(Number(raw) || 0)));
+    } else return;
     refreshAfterConfigChange();
     return;
   }
@@ -4990,11 +5804,13 @@ function startSessionNow() {
 
   const now = Date.now();
   if (session.kind === 'class') rt.planDateKey = activeDateKeyFor(session.data, now);
+  editingWelcomeNote = false;
   rt.index = 0;
   rt.done = false;
   rt.sessionStartedAt = now;
   dismissActiveAlert('main');
   clearPhaseBeeps(session.id, 0);
+  clearSessionHalfwayNotes(session.id);
 
   const first = slots[0];
   if (first.kind === 'activity') {
@@ -5027,6 +5843,7 @@ function beginPresentationTalk() {
   stopVoiceListening();
   dismissActiveAlert('main');
   inlineIntroEdit = false;
+  editingWelcomeNote = false;
   const now = Date.now();
   if (rt.sessionStartedAt == null) rt.sessionStartedAt = now;
   rt.phase = 'talk';
@@ -5188,6 +6005,9 @@ function advanceToSlot(session, rt, nextIndex, now) {
     rt.introStartedAt = null;
     stopVoiceListening();
     recordHistoryIfComplete(session, rt);
+    if (resolvedMoodLevel() !== 'off') {
+      setTimeout(() => launchCelebration('finish', { broadcast: !previewMode.active }), 60);
+    }
     return;
   }
 
@@ -5278,15 +6098,23 @@ function jumpToSpeaker(idx) {
   const slots = sessionSlots(session);
   if (idx < 0 || idx >= slots.length) return;
   const rt = rtFor(session.id);
+  const now = Date.now();
   stopVoiceListening();
   dismissActiveAlert('main');
   rt.done = false;
   rt.index = idx;
-  rt.phase = 'ready';
-  rt.startedAt = null;
   rt.graceEndAt = null;
   rt.introStartedAt = null;
   delete rt.skipped[idx];
+  if (slots[idx].kind === 'activity') {
+    rt.phase = 'run';
+    rt.startedAt = now;
+    if (rt.sessionStartedAt == null) rt.sessionStartedAt = now;
+    rt.starts[idx] = now;
+  } else {
+    rt.phase = 'ready';
+    rt.startedAt = null;
+  }
   saveRuntime();
   renderChips();
   renderStage();
@@ -5423,7 +6251,9 @@ function restartSession() {
     disarmRestart();
     stopVoiceListening();
     dismissActiveAlert('main');
-    previewMode.rt = freshClassRuntime(false);
+    const slots = sessionSlots(session);
+    const isConfFirstPres = session.kind === 'conference' && slots[0]?.kind === 'presentation';
+    previewMode.rt = freshClassRuntime(isConfFirstPres);
     previewBeeped.clear();
     renderStage();
     showToast('Dry run reset');
@@ -5447,9 +6277,11 @@ function restartSession() {
   disarmRestart();
   stopVoiceListening();
   dismissActiveAlert('main');
+  const slots = sessionSlots(session);
+  const startOnIntro = session.kind === 'conference' && slots[0]?.kind === 'presentation';
   runtime.byClass[session.id] = {
-    index: session.kind === 'conference' ? 0 : -1,
-    phase: session.kind === 'conference' ? 'ready' : 'run',
+    index: startOnIntro ? 0 : -1,
+    phase: startOnIntro ? 'ready' : 'run',
     startedAt: null,
     sessionStartedAt: null,
     pausedAt: null,
@@ -5460,6 +6292,7 @@ function restartSession() {
     talkEnds: {},
     qaStarts: {},
     qaEnds: {},
+    ends: {},
     skipped: {},
     adjusts: {},
     introStartedAt: null,
@@ -5471,6 +6304,7 @@ function restartSession() {
   for (const key of [...beeped]) {
     if (key.includes(`:${session.id}:`) || key.startsWith(`${session.id}:`)) beeped.delete(key);
   }
+  clearSessionHalfwayNotes(session.id);
   saveRuntime();
   renderChips();
   renderStage();
@@ -5489,6 +6323,7 @@ function tick() {
   if (runtime.date !== todayKey()) {
     runtime = { date: todayKey(), selected: runtime.selected, byClass: {} };
     beeped.clear();
+    halfwayNoted.clear();
     applyDisplayPrefs();
     saveRuntime();
     renderChips();
@@ -5521,11 +6356,13 @@ function tick() {
       return;
     }
 
-    // 3. Scheduled wall-clock auto-start (Classes on scheduled days, or Conferences with a set start time)
+    // 3. Scheduled wall-clock auto-start (Classes on scheduled days, or Conferences on their scheduled date)
     if (!previewMode.active && sessionHasSchedule(session) && !rt.done && slots.length) {
       const startMs = +startDateFromHHMM(session.data.start);
       const endMs = startMs + sessionDurationMin(session) * 60000;
-      const meetsToday = session.kind === 'conference' || classMeetsOn(session.data, new Date(now));
+      const meetsToday = session.kind === 'conference'
+        ? (!isValidIsoDate(session.data.date) || session.data.date === isoDateKey(new Date(now)))
+        : classMeetsOn(session.data, new Date(now));
 
       if (meetsToday && now >= startMs && now < endMs) {
         if (session.kind === 'class' && rt.index === -1) {
@@ -5916,8 +6753,8 @@ function updateDynamic() {
   const card = $('#stage-card');
   let title = 'Class Timer';
 
-  // Reset card visual signal rings
-  if (card) card.classList.remove('state-warning', 'state-overdue', 'state-qa', 'state-paused', 'state-done');
+  // Reset card visual signal rings & podium traffic-light cues
+  if (card) card.classList.remove('state-warning', 'state-overdue', 'state-qa', 'state-paused', 'state-done', 'podium-green', 'podium-amber', 'podium-red');
 
   const isPaused = rt.pausedAt != null;
   const evalNow = isPaused ? rt.pausedAt : now;
@@ -5937,6 +6774,20 @@ function updateDynamic() {
       if (preRem) renderBigDur(preRem, classMs);
       const pLbl = previewMode.dateKey === 'default' ? 'Default' : fmtShortISODate(previewMode.dateKey);
       title = `Preview (${pLbl}) · ${session.data.name}`;
+    } else if (session.kind === 'class') {
+      const termSt = classTermStatus(session.data, now);
+      if (termSt.phase === 'ended') {
+        title = `Term Ended · ${session.data.name}`;
+      } else if (termSt.nextMs != null && (termSt.nextMs - now) > 72 * 3600000) {
+        const dtStr = new Date(termSt.nextMs).toLocaleDateString([], { month: 'short', day: 'numeric' });
+        title = termSt.phase === 'break'
+          ? `${termSt.breakObj.name} · ${session.data.name}`
+          : `Starts ${dtStr} · ${session.data.name}`;
+      } else {
+        const target = nextScheduledStart(session, now);
+        if (preRem) renderBigDur(preRem, target - now);
+        title = `in ${fmtDur(target - now)} · ${session.data.name}`;
+      }
     } else {
       const target = nextScheduledStart(session, now);
       if (preRem) renderBigDur(preRem, target - now);
@@ -6031,15 +6882,25 @@ function updateDynamic() {
         }
       }
 
-      // Card visual signal rings
+      // Card visual signal rings & optional Conference Podium Traffic-Light cues
+      const showPodiumCue = Boolean(
+        session.kind === 'conference'
+        && session.data.podiumCues !== false
+        && slot.kind === 'presentation'
+        && !isPaused
+      );
       if (card) {
         if (isPaused) card.classList.add('state-paused');
         else if (overdue) card.classList.add('state-overdue');
         else if (warning) card.classList.add('state-warning');
         else if (slot.kind === 'presentation' && rt.phase === 'qa') card.classList.add('state-qa');
+
+        if (showPodiumCue) {
+          card.classList.add(overdue ? 'podium-red' : (warning ? 'podium-amber' : 'podium-green'));
+        }
       }
 
-      // Mini-label phase pills (presentation, conference & paused clarity)
+      // Mini-label phase pills (presentation, conference, break & paused clarity)
       const mini = $('#active-mini-label');
       if (mini) {
         const pausedPill = isPaused ? '<span class="phase-pill pill-paused">Paused</span>' : '';
@@ -6056,18 +6917,49 @@ function updateDynamic() {
               ? (slot.qaWarnSec >= 60 ? `${Math.round(slot.qaWarnSec / 60)} min left` : `${slot.qaWarnSec}s left`)
               : `${slot.talkWarnMin} min signal`;
             statusPill = `<span class="phase-pill pill-warn">${wLabel}</span>`;
+          } else if (showPodiumCue) {
+            statusPill = `<span class="podium-pill is-green"><span class="podium-pill-dot" aria-hidden="true"></span>On Track</span>`;
           }
-          mini.innerHTML = `<span class="phase-pill ${phaseClass}">${esc(slot.name)} · ${phaseText}</span>${pausedPill}${statusPill}`;
+          if (showPodiumCue && !capReached && (warning || overdue)) {
+            const cueCls = overdue ? 'is-red' : 'is-amber';
+            const cueTxt = overdue ? 'Time Up' : 'Wrap Up';
+            statusPill += `<span class="podium-pill ${cueCls}"><span class="podium-pill-dot" aria-hidden="true"></span>${cueTxt}</span>`;
+          }
+          mini.innerHTML = `<span class="phase-pill ${phaseClass}">${phaseText}</span>${pausedPill}${statusPill}`;
+        } else if (slot.isBreak) {
+          mini.innerHTML = `<span class="phase-pill">${esc(slot.name)}</span>${pausedPill}`;
         } else {
           mini.innerHTML = pausedPill;
         }
       }
 
+      // Calm halfway milestone nod on long activities (8+ min, e.g. In-Class Activities)
+      if (!isPaused && !overdue && slot.kind === 'activity' && !slot.isBreak && durMs >= 8 * 60000 && resolvedMoodLevel() !== 'off') {
+        const halfFrac = elapsed / durMs;
+        if (halfFrac >= 0.5 && halfFrac < 0.56) {
+          const hKey = `${previewMode.active ? 'p:' : ''}${session.id}:${rt.index}`;
+          if (!halfwayNoted.has(hKey)) {
+            halfwayNoted.add(hKey);
+            const leftMin = Math.max(1, Math.round(remaining / 60000));
+            showMoodBanner(`Halfway there · ${leftMin} min left`, 5500, { broadcast: !previewMode.active });
+          }
+        }
+      }
+
       // Main big countdown digits
+      const isFinalTen = Boolean(
+        resolvedMoodLevel() !== 'off'
+        && prefs.finalTenPulse !== false
+        && !isPaused
+        && !overdue
+        && remaining > 0
+        && remaining <= 10500
+      );
       const big = $('#act-remaining');
       if (big) {
-        big.classList.remove('over', 'warn', 'qa-tone', 'paused');
+        big.classList.remove('over', 'warn', 'qa-tone', 'paused', 'is-final-ten');
         if (isPaused) big.classList.add('paused');
+        if (isFinalTen) big.classList.add('is-final-ten');
         if (!overdue) {
           renderBigDur(big, remaining);
           if (warning) big.classList.add('warn');
@@ -6123,7 +7015,7 @@ function updateDynamic() {
       windowEl.textContent = `${fmt12Date(new Date(winStart))} – ${fmt12Date(new Date(winEnd))}`;
     } else {
       const conf = session.data;
-      windowEl.textContent = `${conf.talkMin}m talk + ${conf.qaMin}m Q&A`;
+      windowEl.textContent = `${conf.talkMin}m + ${conf.qaMin}m · ${fmtDriftMin(sessionDurationMin(session))}`;
     }
   }
 
@@ -6359,12 +7251,12 @@ function updateDynamic() {
       const bufMs = showBuffer ? proj.bufferMs : 0;
       const totalMs = Math.max(1, slotDurs.reduce((acc, d) => acc + d, 0) + bufMs);
 
-      if (isClassPres) {
+      if (isClassPres || session.kind === 'conference') {
         const allDurs = showBuffer ? [...slotDurs, bufMs] : slotDurs;
         const cumPct = [0];
         allDurs.forEach((d) => cumPct.push(cumPct[cumPct.length - 1] + (d / totalMs) * 100));
 
-        // Update projected clock boundary labels above the presentation bar
+        // Update projected clock boundary labels above the presentation / conference bar
         const boundTimes = [];
         for (let i = 0; i < slots.length; i++) boundTimes.push(proj.win[i].s);
         const lastSlotEnd = slots.length ? proj.win[slots.length - 1].e : proj.classEnd;
@@ -6386,7 +7278,7 @@ function updateDynamic() {
           el.style.left = pct.toFixed(3) + '%';
         });
 
-        // Update live Buffer segment width & remaining duration
+        // Update live Buffer segment width & remaining duration (Presentation classes)
         const bufEl = $('#seg-buffer');
         if (bufEl) {
           const bufPct = (bufMs / totalMs) * 100;
@@ -6403,7 +7295,7 @@ function updateDynamic() {
 
       document.querySelectorAll('#stage .seg[data-i]').forEach((seg) => {
         const i = Number(seg.dataset.i);
-        if (isClassPres) {
+        if (isClassPres || session.kind === 'conference') {
           seg.style.flexBasis = ((slotDurs[i] / totalMs) * 100).toFixed(3) + '%';
           seg.dataset.tipDur = formatSegDurCompact(slotDurs[i]);
           if (proj.win[i]) seg.dataset.tipWindow = `${fmtHM(proj.win[i].s)}–${fmtHM(proj.win[i].e)}`;
@@ -6578,6 +7470,8 @@ function syncDisplayTogglesFromPrefs() {
   const optRoll = $('#opt-roll-digits');
   const optAura = $('#opt-phase-aura');
   const optColorArc = $('#opt-color-arc');
+  const optStandbyMsg = $('#opt-standby-msg');
+  const optFinalTen = $('#opt-final-ten');
   if (optAwake) optAwake.checked = Boolean(prefs.keepAwake);
   if (optDim) optDim.checked = Boolean(prefs.dimFs);
   if (optWarn) optWarn.checked = Boolean(prefs.warnChime);
@@ -6585,6 +7479,8 @@ function syncDisplayTogglesFromPrefs() {
   if (optRoll) optRoll.checked = prefs.rollDigits !== false;
   if (optAura) optAura.checked = prefs.phaseAura !== false;
   if (optColorArc) optColorArc.checked = prefs.colorArc !== false;
+  if (optStandbyMsg) optStandbyMsg.checked = prefs.standbyMessage !== false;
+  if (optFinalTen) optFinalTen.checked = prefs.finalTenPulse !== false;
 }
 
 function applyImportedPrefs(rawPrefs) {
@@ -6609,6 +7505,8 @@ function applyImportedPrefs(rawPrefs) {
   renderTimerFontPicker();
   renderBarStylePicker();
   renderSoundSettings();
+  renderClassroomMoodSettings();
+  syncStandbyAmbientLoop();
   broadcastDisplayState(true);
   return true;
 }
@@ -6630,6 +7528,7 @@ function setSettingsTab(tab) {
     renderTimerFontPicker();
     renderBarStylePicker();
     renderSoundSettings();
+    renderClassroomMoodSettings();
     ensureBarShaderLoop();
   }
 }
@@ -6651,16 +7550,121 @@ function closeSettings() {
   $('#settings-overlay').classList.add('hidden');
 }
 
+function fmtShortDateRange(startIso, endIso) {
+  if (!startIso) return '';
+  const fmt = (iso) => parseISODate(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  if (!endIso || endIso === startIso) return fmt(startIso);
+  return `${fmt(startIso)} – ${fmt(endIso)}`;
+}
+
 function renderSettings() {
   const todayIso = isoDateKey();
   const daysEqual = (a, b) => a.length === b.length && a.every((v, idx) => v === b[idx]);
+  const sem = activeSemester();
+
+  // 1. Semesters Panel
+  const semPanel = $('#semesters-panel');
+  if (semPanel && sem) {
+    const semTabsHTML = config.semesters.length > 1 ? `
+      <div class="sem-tabs" role="tablist" aria-label="Semesters">
+        ${config.semesters.map((s) => {
+          const { st, tabMeta } = semesterBadgeInfo(s);
+          const isCur = s.id === sem.id;
+          return `
+            <button type="button" class="sem-tab ${isCur ? 'active' : ''}" data-action="select-sem" data-sem-id="${s.id}" role="tab" aria-selected="${isCur}">
+              <span class="sem-status-dot is-${st}" aria-hidden="true"></span>
+              <span class="sem-tab-name">${esc(s.name)}</span>
+              <span class="sem-tab-meta">${esc(tabMeta)}</span>
+            </button>`;
+        }).join('')}
+      </div>` : '';
+
+    const curClassesCount = classesInSemester(sem.id).length;
+    const newSemHTML = creatingSemester ? `
+      <div class="sem-new-box">
+        <div class="sem-new-title">Create New Semester</div>
+        <div class="sem-head">
+          <input id="new-sem-name" class="in sem-name-in" type="text" value="${esc(suggestNextSemesterName(sem.name))}" placeholder="Semester name (e.g. Fall 2026)">
+        </div>
+        <div class="sem-dates-row">
+          <label class="sem-date-field"><span>Start</span><input id="new-sem-start" class="in" type="date" max="9999-12-31" value=""></label>
+          <label class="sem-date-field"><span>End</span><input id="new-sem-end" class="in" type="date" max="9999-12-31" value=""></label>
+        </div>
+        ${curClassesCount ? `
+          <label class="check" style="margin:0;font-size:0.83rem">
+            <input id="new-sem-clone" type="checkbox" checked>
+            <span>Clone ${curClassesCount} class${curClassesCount === 1 ? '' : 'es'} &amp; default plans from <strong>${esc(sem.name)}</strong> (archives ${esc(sem.name)} cleanly)</span>
+          </label>` : ''}
+        <div style="display:flex;gap:0.45rem;justify-content:flex-end">
+          <button type="button" class="btn xs ghost" data-action="cancel-new-sem">Cancel</button>
+          <button type="button" class="btn xs accent-outline" data-action="confirm-new-sem">Create semester</button>
+        </div>
+      </div>` : '';
+
+    const { st: semSt, badgeText } = semesterBadgeInfo(sem);
+
+    const breaksHTML = (sem.breaks || []).length ? `
+      <div class="sem-break-list">
+        ${sem.breaks.map((b) => `
+          <span class="sem-break-chip" data-break="${b.id}">
+            <span>${esc(b.name)}</span>
+            <span class="unit">${esc(fmtShortDateRange(b.start, b.end))}</span>
+            <button type="button" class="icon-btn del" data-action="del-break" title="Remove break">${ICO.x}</button>
+          </span>`).join('')}
+      </div>` : '';
+
+    semPanel.innerHTML = `
+      ${semTabsHTML}
+      ${newSemHTML}
+      <div class="sem-card" data-sem="${sem.id}">
+        <div class="sem-head">
+          <input class="in sem-name-in" data-field="sem-name" value="${esc(sem.name)}" placeholder="Semester name" aria-label="Semester name">
+          <span class="sem-badge is-${semSt}">${esc(badgeText)}</span>
+          ${config.semesters.length > 1 ? `<button type="button" class="icon-btn del" data-action="del-sem" title="Delete semester and its classes">${ICO.x}</button>` : ''}
+        </div>
+        <div class="sem-dates-row">
+          <label class="sem-date-field"><span>Start</span><input class="in" data-field="sem-start" type="date" max="9999-12-31" value="${esc(sem.start)}" aria-label="Semester start date"></label>
+          <label class="sem-date-field"><span>End</span><input class="in" data-field="sem-end" type="date" max="9999-12-31" value="${esc(sem.end)}" aria-label="Semester end date"></label>
+        </div>
+        <div class="sem-breaks">
+          <div class="sem-breaks-head">
+            <span>Holidays &amp; Breaks (No Class)</span>
+            ${sem.breaks.length ? `<span>${sem.breaks.length} scheduled</span>` : ''}
+          </div>
+          ${breaksHTML}
+          <div class="sem-break-add">
+            <input id="new-break-name" class="in sem-break-name-in" type="text" placeholder="Break name (e.g. Spring Break, MLK Day)">
+            <input id="new-break-start" class="in" type="date" max="9999-12-31" aria-label="Break start date" title="Start date">
+            <span class="unit">–</span>
+            <input id="new-break-end" class="in" type="date" max="9999-12-31" aria-label="Break end date (optional)" title="End date (optional for single-day holiday)">
+            <button type="button" class="btn xs ghost" data-action="add-break">${ICO.plus}<span>Add break</span></button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  const clsHeading = $('#classes-sec-heading');
+  if (clsHeading) {
+    clsHeading.textContent = sem ? `Classes · ${sem.name}` : 'Classes';
+  }
+
+  const semClasses = sem ? classesInSemester(sem.id) : config.classes;
   const classesList = $('#classes-list');
-  classesList.innerHTML = config.classes.map((c) => {
+  classesList.innerHTML = semClasses.map((c) => {
     const days = classDays(c);
     const isMWF = daysEqual(days, [1, 3, 5]);
     const isTuTh = daysEqual(days, [2, 4]);
     const isWeekdays = daysEqual(days, [1, 2, 3, 4, 5]);
     const datedCount = c.datedPlans ? Object.keys(c.datedPlans).filter((dk) => dk >= todayIso).length : 0;
+    const hasCustomDates = Boolean(c.startDate || c.endDate);
+    const datesOpen = hasCustomDates || expandedClassDateIds.has(c.id);
+    const packObj = factPackById(c.factPack);
+    const customFactCount = Array.isArray(c.customFacts) ? c.customFacts.length : 0;
+    const hasFacts = Boolean(packObj || customFactCount > 0);
+    const factsOpen = expandedClassFactIds.has(c.id);
+    const factsBtnLabel = packObj
+      ? (customFactCount ? `${packObj.short} +${customFactCount}` : packObj.short)
+      : (customFactCount ? `${customFactCount} fact${customFactCount === 1 ? '' : 's'}` : 'Facts');
     return `
       <div class="class-card" data-class="${c.id}">
         <div class="class-card-top">
@@ -6685,21 +7689,38 @@ function renderSettings() {
             <button type="button" class="day-preset ${isMWF ? 'active' : ''}" data-action="set-days" data-days="1,3,5">MWF</button>
             <button type="button" class="day-preset ${isTuTh ? 'active' : ''}" data-action="set-days" data-days="2,4">TuTh</button>
             <button type="button" class="day-preset ${isWeekdays ? 'active' : ''}" data-action="set-days" data-days="1,2,3,4,5">M–F</button>
+            <button type="button" class="day-preset ${hasFacts ? 'active' : ''}" data-action="toggle-cls-facts" title="Configure Standby subject fact pack &amp; custom course facts">${esc(factsBtnLabel)}</button>
+            <button type="button" class="day-preset ${hasCustomDates ? 'active' : ''}" data-action="toggle-cls-dates" title="Optional custom start/end dates for half-term courses">${hasCustomDates ? 'Custom dates' : 'Dates'}</button>
             ${datedCount ? `<span class="date-plan-badge" title="Upcoming date-specific plans scheduled">${datedCount} dated</span>` : ''}
           </div>
         </div>
+        ${factsOpen ? `
+          <div class="class-facts-panel">
+            <div class="class-facts-head">
+              <div class="class-facts-head-left">
+                <span class="unit">Standby facts:</span>
+                <select class="in class-facts-select" data-field="cls-fact-pack" aria-label="Subject fact pack">
+                  <option value="none" ${!packObj ? 'selected' : ''}>Custom facts only (Off)</option>
+                  ${FACT_PACKS.map((fp) => `<option value="${fp.id}" ${c.factPack === fp.id ? 'selected' : ''}>${esc(fp.name)} (${fp.facts.length})</option>`).join('')}
+                </select>
+              </div>
+              <button type="button" class="btn xs ghost" data-action="copy-fact-prompt" title="Copy an AI prompt tailored to this class so you can paste custom facts below">${ICO.copy}<span>Copy AI prompt</span></button>
+            </div>
+            <textarea class="in class-facts-ta" data-field="cls-custom-facts" placeholder="Optional custom facts or warm-up trivia for ${esc(c.name)} — one per line (synced via Gist, rotates without repeats)">${esc((c.customFacts || []).join('\n'))}</textarea>
+            <div class="class-facts-foot">
+              <span>${customFactCount ? `${customFactCount} custom fact${customFactCount === 1 ? '' : 's'} (shown first, rotated cleanly without repeats)` : 'Paste your own syllabus facts above, or pick a built-in subject pack'}</span>
+              ${customFactCount ? `<button type="button" class="btn xs ghost" data-action="clear-cls-facts">Clear custom</button>` : ''}
+            </div>
+          </div>` : ''}
+        ${datesOpen ? `
+          <div class="class-custom-dates">
+            <span class="unit">Course dates override (optional):</span>
+            <label class="sem-date-field"><span>Start</span><input class="in" data-field="cls-start-date" type="date" max="9999-12-31" value="${esc(c.startDate || '')}"></label>
+            <label class="sem-date-field"><span>End</span><input class="in" data-field="cls-end-date" type="date" max="9999-12-31" value="${esc(c.endDate || '')}"></label>
+            <button type="button" class="btn xs ghost${hasCustomDates ? '' : ' hidden'}" data-action="clear-cls-dates">Use semester dates</button>
+          </div>` : ''}
       </div>`;
-  }).join('') || '<p class="muted">No classes yet. Click <strong>+ New class</strong> above to add one.</p>';
-
-  const confList = $('#conferences-list');
-  confList.innerHTML = config.conferences.map((conf) => `
-    <div class="conf-setup-row" data-conf="${conf.id}">
-      ${ICO.gradCap}
-      <input class="in" data-field="sconf-name" value="${esc(conf.name)}" placeholder="Conference name">
-      <input class="in" style="max-width:7.2rem;flex:0 0 auto" data-field="sconf-start" type="time" value="${esc(conf.start || '')}" title="Optional auto-start time">
-      <span class="unit">${conf.talkMin}m + ${conf.qaMin}m · ${conf.speakers.length} speaker${conf.speakers.length === 1 ? '' : 's'}</span>
-      <button type="button" class="icon-btn del" data-action="del-conf" title="Remove conference">${ICO.x}</button>
-    </div>`).join('') || '<p class="muted">No conferences yet. Click <strong>+ New conference</strong> above to add one.</p>';
+  }).join('') || `<p class="muted">No classes in ${esc(sem ? sem.name : 'this semester')} yet. Click <strong>+ New class</strong> above to add one.</p>`;
 
   const setsList = $('#sets-list');
   const activeCls = currentSession()?.kind === 'class' ? currentSession().data : null;
@@ -6792,7 +7813,7 @@ function renderSettings() {
   const dataSum = $('#data-summary');
   if (dataSum) {
     const syncText = isSyncConnected() ? (sync.token ? ' · two-way Gist sync active' : ' · read-only Gist connected') : ' · stored locally in this browser';
-    dataSum.textContent = `${config.classes.length} class${config.classes.length === 1 ? '' : 'es'} · ${config.conferences.length} conference${config.conferences.length === 1 ? '' : 's'} · ${config.activitySets.length} template${config.activitySets.length === 1 ? '' : 's'} · ${historyLog.length} logged run${historyLog.length === 1 ? '' : 's'}${syncText}.`;
+    dataSum.textContent = `${config.semesters.length} semester${config.semesters.length === 1 ? '' : 's'} · ${config.classes.length} class${config.classes.length === 1 ? '' : 'es'} · ${config.conferences.length} conference${config.conferences.length === 1 ? '' : 's'} · ${config.activitySets.length} template${config.activitySets.length === 1 ? '' : 's'} · ${historyLog.length} logged run${historyLog.length === 1 ? '' : 's'}${syncText}.`;
   }
 
   renderSyncPanel();
@@ -6802,8 +7823,261 @@ function refreshAfterConfigChange({ structural = false } = {}) {
   sanitizeRuntime();
   markConfigChanged();
   if (structural && !$('#settings-overlay').classList.contains('hidden')) renderSettings();
+  if (!$('#conferences-overlay')?.classList.contains('hidden')) renderConferencesModal();
   renderChips();
   renderStage();
+}
+
+/* ================= Conferences Modal (Option A Launcher) ================= */
+
+function openConferences({ startNew = false } = {}) {
+  creatingConference = !!startNew;
+  renderConferencesModal();
+  $('#conferences-overlay')?.classList.remove('hidden');
+  if (creatingConference) {
+    setTimeout(() => {
+      const el = $('#new-conf-name');
+      if (el) { el.focus(); el.select(); }
+    }, 30);
+  }
+}
+
+function closeConferences() {
+  creatingConference = false;
+  $('#conferences-overlay')?.classList.add('hidden');
+}
+
+function renderConferencesModal() {
+  const body = $('#conferences-body');
+  if (!body) return;
+  const active = currentSession();
+  const sems = Array.isArray(config.semesters) ? config.semesters : [];
+  const curSem = activeSemester();
+  const defaultTitle = config.conferences.length ? `Senior Conference ${config.conferences.length + 1}` : 'Senior Conference';
+
+  const newBoxHTML = creatingConference ? `
+    <div class="conf-new-box">
+      <div class="sem-new-title">Create New Conference</div>
+      <input id="new-conf-name" class="in" type="text" value="${esc(defaultTitle)}" placeholder="Event name (e.g. Senior Conference, Thesis Defense)">
+      <div class="conf-new-grid">
+        <div class="field-stack">
+          <label>Date (optional)</label>
+          <input id="new-conf-date" class="in" type="date" max="9999-12-31" value="">
+        </div>
+        <div class="field-stack">
+          <label>Start time (optional)</label>
+          <input id="new-conf-start" class="in" type="time" value="">
+        </div>
+        <div class="field-stack">
+          <label>Talk (min)</label>
+          <input id="new-conf-talk" class="in" type="number" min="1" max="120" value="20">
+        </div>
+        <div class="field-stack">
+          <label>Q&amp;A (min)</label>
+          <input id="new-conf-qa" class="in" type="number" min="0" max="60" value="5">
+        </div>
+        ${sems.length > 1 ? `
+          <div class="field-stack">
+            <label>Semester</label>
+            <select id="new-conf-sem" class="in">
+              <option value="">Any semester</option>
+              ${sems.map((s) => `<option value="${s.id}" ${curSem && s.id === curSem.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+            </select>
+          </div>` : ''}
+      </div>
+      <div style="display:flex;gap:0.45rem;justify-content:flex-end">
+        <button type="button" class="btn xs ghost" data-caction="cancel-new-conf">Cancel</button>
+        <button type="button" class="btn xs accent-outline" data-caction="confirm-new-conf">Create &amp; Open</button>
+      </div>
+    </div>` : '';
+
+  if (!config.conferences.length && !creatingConference) {
+    body.innerHTML = `
+      <div class="conf-empty">
+        <span class="conf-empty-ico">${ICO.gradCap}</span>
+        <h3>No conferences scheduled yet</h3>
+        <p>Run senior conferences, thesis defenses, or guest talks with private advisor intro notes, hands-free auto-start, breaks, and a clean projector Welcome Slide — without cluttering your daily classes bar.</p>
+        <button type="button" class="btn small accent-outline" data-caction="start-new-conf">${ICO.plus}<span>Create your first conference</span></button>
+      </div>`;
+    return;
+  }
+
+  const nowMs = Date.now();
+  const decorated = config.conferences.map((conf) => ({
+    conf,
+    st: conferenceStatus(conf, nowMs),
+    live: isConferenceLive(conf),
+  }));
+
+  const activeGroup = decorated
+    .filter((x) => x.live || x.st.state !== 'past')
+    .sort((a, b) => {
+      if (a.live !== b.live) return a.live ? -1 : 1;
+      const order = { today: 0, upcoming: 1, unscheduled: 2 };
+      if (order[a.st.state] !== order[b.st.state]) return order[a.st.state] - order[b.st.state];
+      if (a.st.date && b.st.date) return a.st.date.localeCompare(b.st.date);
+      return a.conf.name.localeCompare(b.conf.name);
+    });
+
+  const pastGroup = decorated
+    .filter((x) => !x.live && x.st.state === 'past')
+    .sort((a, b) => (b.st.date || '').localeCompare(a.st.date || ''));
+
+  const renderCard = ({ conf, st, live }) => {
+    const isCurrent = Boolean(active && active.kind === 'conference' && active.id === conf.id);
+    const counts = conferenceCounts(conf);
+    const totalMin = conferenceTotalMin(conf);
+    const semObj = conf.semesterId ? sems.find((s) => s.id === conf.semesterId) : null;
+    let statusPill = '';
+    if (live) statusPill = '<span class="conf-status-pill is-live">Live</span>';
+    else if (st.state === 'today') statusPill = '<span class="conf-status-pill is-today">Today</span>';
+    else if (st.state === 'upcoming') {
+      const dateStr = parseISODate(st.date).toLocaleDateString([], { month: 'short', day: 'numeric' });
+      statusPill = `<span class="conf-status-pill is-upcoming">${esc(dateStr)}${st.diffDays > 1 ? ` · in ${st.diffDays}d` : ' · Tomorrow'}</span>`;
+    } else if (st.state === 'past') {
+      const dateStr = parseISODate(st.date).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+      statusPill = `<span class="conf-status-pill">${esc(dateStr)}</span>`;
+    } else {
+      statusPill = '<span class="conf-status-pill">On demand</span>';
+    }
+
+    const metaParts = [];
+    if (conf.start) metaParts.push(fmt12(conf.start));
+    metaParts.push(`${conf.talkMin}m + ${conf.qaMin}m`);
+    metaParts.push(`${counts.speakers} speaker${counts.speakers === 1 ? '' : 's'}${counts.breaks ? ` · ${counts.breaks} break${counts.breaks === 1 ? '' : 's'}` : ''}`);
+    metaParts.push(fmtDriftMin(totalMin));
+    if (semObj && sems.length > 1) metaParts.push(semObj.name);
+
+    return `
+      <div class="conf-card ${isCurrent ? 'is-current' : ''} ${st.state === 'past' && !live ? 'is-past' : ''}" data-conf="${conf.id}">
+        <div class="conf-card-main">
+          <div class="conf-card-title-row">
+            <span class="conf-card-name">${esc(conf.name)}</span>
+            ${statusPill}
+            ${conf.pinned ? '<span class="conf-status-pill is-pinned">Pinned</span>' : ''}
+          </div>
+          <div class="conf-card-meta">${esc(metaParts.join(' · '))}</div>
+        </div>
+        <div class="conf-card-actions">
+          <button type="button" class="btn xs ${isCurrent ? 'ghost' : 'accent-outline'}" data-caction="open-conf">${isCurrent ? 'Viewing' : 'Open'}</button>
+          <button type="button" class="icon-btn ${conf.pinned ? 'active' : ''}" data-caction="pin-conf" title="${conf.pinned ? 'Unpin from top bar (appears automatically on conference day)' : 'Pin to top bar so it stays visible alongside classes'}" aria-label="Pin to top bar">${ICO.pin}</button>
+          <button type="button" class="icon-btn" data-caction="dup-conf" title="Duplicate conference" aria-label="Duplicate conference">${ICO.copy}</button>
+          <button type="button" class="icon-btn del" data-caction="del-conf" title="Delete conference" aria-label="Delete conference">${ICO.x}</button>
+        </div>
+      </div>`;
+  };
+
+  let listHTML = '';
+  if (activeGroup.length) {
+    listHTML += `
+      <div class="conf-group-label">
+        <span>Active &amp; Upcoming (${activeGroup.length})</span>
+        <span class="unit">Auto-appears in top bar on conference day</span>
+      </div>
+      <div class="conf-card-list">${activeGroup.map(renderCard).join('')}</div>`;
+  }
+  if (pastGroup.length) {
+    listHTML += `
+      <div class="conf-group-label">
+        <span>Past / Archived (${pastGroup.length})</span>
+        <span class="unit">Kept cleanly out of your class bar</span>
+      </div>
+      <div class="conf-card-list">${pastGroup.map(renderCard).join('')}</div>`;
+  }
+
+  body.innerHTML = newBoxHTML + listHTML;
+}
+
+function handleConferencesClick(e) {
+  const btn = e.target.closest('[data-caction]');
+  if (!btn) return;
+  const action = btn.dataset.caction;
+  const cardEl = btn.closest('[data-conf]');
+  const conf = cardEl && config.conferences.find((c) => c.id === cardEl.dataset.conf);
+
+  if (action === 'start-new-conf') {
+    creatingConference = true;
+    renderConferencesModal();
+    setTimeout(() => { const el = $('#new-conf-name'); if (el) { el.focus(); el.select(); } }, 30);
+    return;
+  }
+  if (action === 'cancel-new-conf') {
+    creatingConference = false;
+    renderConferencesModal();
+    return;
+  }
+  if (action === 'confirm-new-conf') {
+    const nameIn = $('#new-conf-name');
+    const dateIn = $('#new-conf-date');
+    const startIn = $('#new-conf-start');
+    const talkIn = $('#new-conf-talk');
+    const qaIn = $('#new-conf-qa');
+    const semIn = $('#new-conf-sem');
+    const rawDate = dateIn ? dateIn.value : '';
+    if (rawDate && !isValidIsoDate(rawDate)) {
+      dateIn?.focus();
+      showToast('Enter a valid 4-digit year for the conference date', true);
+      return;
+    }
+    const name = (nameIn ? nameIn.value : '').trim() || 'Senior Conference';
+    const semId = semIn ? semIn.value : (activeSemester()?.id || '');
+    const confObj = defaultConference(name, semId);
+    confObj.date = rawDate || '';
+    confObj.start = startIn ? (startIn.value || '') : '';
+    confObj.talkMin = Math.max(1, Math.round(Number(talkIn?.value) || 20));
+    confObj.qaMin = Math.max(0, Math.round(Number(qaIn?.value ?? 5)));
+    config.conferences.push(confObj);
+    creatingConference = false;
+    closeConferences();
+    switchToSessionById(confObj.id);
+    plannerOpen = true;
+    plannerSubpanel = null;
+    refreshAfterConfigChange();
+    showToast(`Created ${confObj.name}`);
+    return;
+  }
+  if (action === 'open-conf' && conf) {
+    closeConferences();
+    switchToSessionById(conf.id);
+    return;
+  }
+  if (action === 'pin-conf' && conf) {
+    conf.pinned = !conf.pinned;
+    refreshAfterConfigChange();
+    showToast(conf.pinned ? `Pinned ${conf.name} to top bar` : `Unpinned ${conf.name} from top bar`);
+    return;
+  }
+  if (action === 'dup-conf' && conf) {
+    const copy = JSON.parse(JSON.stringify(conf));
+    copy.id = uid();
+    copy.name = `${conf.name} (Copy)`;
+    copy.date = '';
+    copy.pinned = false;
+    copy.speakers = (copy.speakers || []).map((sp) => ({ ...sp, id: uid() }));
+    config.conferences.push(copy);
+    refreshAfterConfigChange();
+    showToast(`Duplicated ${conf.name}`);
+    return;
+  }
+  if (action === 'del-conf' && conf) {
+    e.stopPropagation();
+    if (!confirmSetupTwoTap(`del-conf:${conf.id}`, btn, 'Delete?')) return;
+    const removedName = conf.name;
+    config.conferences = config.conferences.filter((c) => c.id !== conf.id);
+    if (runtime.selected === conf.id) {
+      runtime.selected = pickDefaultSessionId();
+      saveRuntime();
+    }
+    refreshAfterConfigChange();
+    showToast(`Removed ${removedName}`);
+  }
+}
+
+function handleConferencesKeydown(e) {
+  if (e.key === 'Enter' && e.target.id === 'new-conf-name') {
+    e.preventDefault();
+    $('#conferences-body [data-caction="confirm-new-conf"]')?.click();
+  }
 }
 
 function handleSettingsClick(e) {
@@ -6816,10 +8090,151 @@ function handleSettingsClick(e) {
   const confEl = btn.closest('[data-conf]');
   const set = setEl && config.activitySets.find((s) => s.id === setEl.dataset.set);
   const cls = classEl && config.classes.find((c) => c.id === classEl.dataset.class);
+  const semEl = btn.closest('[data-sem]');
+  const sem = semEl ? config.semesters.find((s) => s.id === semEl.dataset.sem) : activeSemester();
 
   let undoToastMsg = null;
 
-  if (action === 'toggle-set-edit' && set) {
+  if (action === 'select-sem') {
+    const targetId = btn.dataset.semId;
+    if (targetId && config.semesters.some((s) => s.id === targetId) && config.activeSemesterId !== targetId) {
+      config.activeSemesterId = targetId;
+      creatingSemester = false;
+      plannerOpen = false;
+      plannerSubpanel = null;
+      plannerDateKey = 'default';
+      runtime.selected = pickDefaultSessionId();
+      saveRuntime();
+      refreshAfterConfigChange({ structural: true });
+      const chosen = activeSemester();
+      if (chosen) showToast(`Switched to ${chosen.name}`);
+    }
+    return;
+  } else if (action === 'cancel-new-sem') {
+    creatingSemester = false;
+    renderSettings();
+    return;
+  } else if (action === 'confirm-new-sem') {
+    const nameIn = $('#new-sem-name');
+    const startIn = $('#new-sem-start');
+    const endIn = $('#new-sem-end');
+    const name = (nameIn ? nameIn.value : '').trim() || suggestNextSemesterName(sem?.name);
+    const startRaw = startIn ? startIn.value : '';
+    const endRaw = endIn ? endIn.value : '';
+    if (startRaw && !isValidIsoDate(startRaw)) {
+      startIn?.focus();
+      showToast('Enter a valid 4-digit start year', true);
+      return;
+    }
+    if (endRaw && !isValidIsoDate(endRaw)) {
+      endIn?.focus();
+      showToast('Enter a valid 4-digit end year', true);
+      return;
+    }
+    const startVal = startRaw || '';
+    const endVal = (startVal && endRaw && endRaw < startVal) ? startVal : (endRaw || '');
+    const shouldClone = Boolean($('#new-sem-clone')?.checked);
+    const newSem = { id: uid(), name, start: startVal, end: endVal, breaks: [] };
+    config.semesters.unshift(newSem);
+    let clonedCount = 0;
+    if (shouldClone && sem) {
+      const srcClasses = classesInSemester(sem.id);
+      srcClasses.forEach((src) => {
+        config.classes.push({
+          id: uid(),
+          name: src.name,
+          start: src.start,
+          durationMin: src.durationMin,
+          days: src.days ? src.days.slice() : undefined,
+          setId: src.setId || '',
+          semesterId: newSem.id,
+          startDate: '',
+          endDate: '',
+          welcomeNote: '',
+          factPack: src.factPack || 'none',
+          customFacts: Array.isArray(src.customFacts) ? src.customFacts.slice() : [],
+          plan: clonePlanObj(src.plan),
+          datedPlans: {},
+        });
+        clonedCount += 1;
+      });
+    }
+    config.activeSemesterId = newSem.id;
+    creatingSemester = false;
+    plannerOpen = false;
+    plannerSubpanel = null;
+    plannerDateKey = 'default';
+    runtime.selected = pickDefaultSessionId();
+    saveRuntime();
+    refreshAfterConfigChange({ structural: true });
+    showToast(clonedCount ? `Created ${name} with ${clonedCount} cloned class${clonedCount === 1 ? '' : 'es'}` : `Created ${name}`);
+    return;
+  } else if (action === 'del-sem' && sem && config.semesters.length > 1) {
+    e.stopPropagation();
+    if (!confirmSetupTwoTap(`del-sem:${sem.id}`, btn, 'Delete?')) return;
+    const removedName = sem.name;
+    config.semesters = config.semesters.filter((s) => s.id !== sem.id);
+    config.classes = config.classes.filter((c) => c.semesterId !== sem.id);
+    config.conferences.forEach((c) => { if (c.semesterId === sem.id) c.semesterId = ''; });
+    config.activeSemesterId = config.semesters[0].id;
+    runtime.selected = pickDefaultSessionId();
+    saveRuntime();
+    showToast(`Deleted semester "${removedName}"`);
+  } else if (action === 'add-break' && sem) {
+    const startIn = $('#new-break-start');
+    const endIn = $('#new-break-end');
+    const nameIn = $('#new-break-name');
+    const bStart = startIn ? startIn.value : '';
+    if (!isValidIsoDate(bStart)) {
+      startIn?.focus();
+      showToast('Enter a valid start date for the break', true);
+      return;
+    }
+    const rawEnd = endIn ? endIn.value : '';
+    if (rawEnd && !isValidIsoDate(rawEnd)) {
+      endIn?.focus();
+      showToast('Enter a valid end date for the break', true);
+      return;
+    }
+    const bEnd = (rawEnd && rawEnd >= bStart) ? rawEnd : bStart;
+    const bName = (nameIn ? nameIn.value : '').trim() || 'No Class';
+    if (!Array.isArray(sem.breaks)) sem.breaks = [];
+    sem.breaks.push({ id: uid(), name: bName, start: bStart, end: bEnd });
+    sem.breaks.sort((a, b) => a.start.localeCompare(b.start));
+    showToast(`Added break: ${bName}`);
+  } else if (action === 'del-break' && sem) {
+    const brEl = btn.closest('[data-break]');
+    if (!brEl) return;
+    sem.breaks = (sem.breaks || []).filter((b) => b.id !== brEl.dataset.break);
+  } else if (action === 'toggle-cls-facts' && cls) {
+    if (expandedClassFactIds.has(cls.id)) expandedClassFactIds.delete(cls.id);
+    else expandedClassFactIds.add(cls.id);
+    renderSettings();
+    return;
+  } else if (action === 'clear-cls-facts' && cls) {
+    cls.customFacts = [];
+  } else if (action === 'copy-fact-prompt' && cls) {
+    const packObj = factPackById(cls.factPack);
+    const topicHint = packObj ? packObj.name : cls.name;
+    const promptText = `Generate 35 short, accurate, engaging 1-sentence fun facts or bite-sized warm-up trivia for a college ${topicHint} course (class: ${cls.name}). Keep each under 135 characters, plain text with no numbering or bullet symbols, one per line so I can paste them directly into my classroom timer.`;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(promptText)
+        .then(() => showToast(`Copied AI prompt for ${cls.name} — paste results below!`))
+        .catch(() => showToast('Could not access clipboard', true));
+    } else {
+      showToast('Clipboard unavailable in this browser', true);
+    }
+    return;
+  } else if (action === 'toggle-cls-dates' && cls) {
+    if (expandedClassDateIds.has(cls.id)) expandedClassDateIds.delete(cls.id);
+    else expandedClassDateIds.add(cls.id);
+    renderSettings();
+    return;
+  } else if (action === 'clear-cls-dates' && cls) {
+    cls.startDate = '';
+    cls.endDate = '';
+    expandedClassDateIds.delete(cls.id);
+  } else if (action === 'toggle-set-edit' && set) {
     if (expandedTemplateIds.has(set.id)) expandedTemplateIds.delete(set.id);
     else expandedTemplateIds.add(set.id);
     renderSettings();
@@ -6920,6 +8335,16 @@ function handleSettingsInput(e) {
 }
 
 function handleSettingsKeydown(e) {
+  if (e.key === 'Enter' && e.target.id === 'new-sem-name') {
+    e.preventDefault();
+    $('#semesters-panel [data-action="confirm-new-sem"]')?.click();
+    return;
+  }
+  if (e.key === 'Enter' && e.target.id === 'new-break-name') {
+    e.preventDefault();
+    $('#semesters-panel [data-action="add-break"]')?.click();
+    return;
+  }
   const input = e.target.closest('input[data-field="act-name"], input[data-field="act-min"]');
   if (!input) return;
   const setEl = input.closest('[data-set]');
@@ -6956,6 +8381,95 @@ function handleSettingsKeydown(e) {
   refreshAfterConfigChange({ structural: true });
 }
 
+function semesterBadgeInfo(sem) {
+  const st = semesterStatus(sem);
+  let badgeText = 'No dates set';
+  if (sem.start && sem.end) {
+    const wks = Math.max(1, Math.ceil(((parseISODate(sem.end) - parseISODate(sem.start)) / 86400000 + 1) / 7));
+    badgeText = st === 'ended' ? `Ended · ${wks} wks` : (st === 'upcoming' ? `Upcoming · ${wks} wks` : `Active · ${wks} wks`);
+  } else if (sem.start) {
+    badgeText = st === 'upcoming' ? `Starts ${fmtShortDateRange(sem.start)}` : `Since ${fmtShortDateRange(sem.start)}`;
+  } else if (sem.end) {
+    badgeText = st === 'ended' ? `Ended ${fmtShortDateRange(sem.end)}` : `Until ${fmtShortDateRange(sem.end)}`;
+  }
+  const count = classesInSemester(sem.id).length;
+  const tabMeta = st === 'ended' ? 'Ended' : (st === 'upcoming' ? 'Upcoming' : `${count} ${count === 1 ? 'class' : 'classes'}`);
+  return { st, badgeText, tabMeta };
+}
+
+function syncSemesterCardMetaInPlace(sem) {
+  if (!sem) return;
+  const { st, badgeText, tabMeta } = semesterBadgeInfo(sem);
+  const card = $(`#semesters-panel .sem-card[data-sem="${sem.id}"]`);
+  if (card) {
+    const badge = card.querySelector('.sem-badge');
+    if (badge) {
+      badge.className = `sem-badge is-${st}`;
+      badge.textContent = badgeText;
+    }
+    const startIn = card.querySelector('[data-field="sem-start"]');
+    if (startIn && document.activeElement !== startIn && startIn.value !== (sem.start || '')) {
+      startIn.value = sem.start || '';
+    }
+    const endIn = card.querySelector('[data-field="sem-end"]');
+    if (endIn && document.activeElement !== endIn && endIn.value !== (sem.end || '')) {
+      endIn.value = sem.end || '';
+    }
+  }
+  const tab = $(`#semesters-panel .sem-tab[data-sem-id="${sem.id}"]`);
+  if (tab) {
+    const dot = tab.querySelector('.sem-status-dot');
+    if (dot) dot.className = `sem-status-dot is-${st}`;
+    const nameEl = tab.querySelector('.sem-tab-name');
+    if (nameEl) nameEl.textContent = sem.name;
+    const metaEl = tab.querySelector('.sem-tab-meta');
+    if (metaEl) metaEl.textContent = tabMeta;
+  }
+  const clsHeading = $('#classes-sec-heading');
+  if (clsHeading && activeSemester()?.id === sem.id) {
+    clsHeading.textContent = `Classes · ${sem.name}`;
+  }
+}
+
+function syncClassDatesMetaInPlace(cls) {
+  if (!cls) return;
+  const card = $(`#classes-list .class-card[data-class="${cls.id}"]`);
+  if (!card) return;
+  const hasCustomDates = Boolean(cls.startDate || cls.endDate);
+  const toggleBtn = card.querySelector('[data-action="toggle-cls-dates"]');
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active', hasCustomDates);
+    toggleBtn.textContent = hasCustomDates ? 'Custom dates' : 'Dates';
+  }
+  const clearBtn = card.querySelector('[data-action="clear-cls-dates"]');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !hasCustomDates);
+  const startIn = card.querySelector('[data-field="cls-start-date"]');
+  if (startIn && document.activeElement !== startIn && startIn.value !== (cls.startDate || '')) {
+    startIn.value = cls.startDate || '';
+  }
+  const endIn = card.querySelector('[data-field="cls-end-date"]');
+  if (endIn && document.activeElement !== endIn && endIn.value !== (cls.endDate || '')) {
+    endIn.value = cls.endDate || '';
+  }
+}
+
+function handleSettingsFocusout(e) {
+  const input = e.target.closest('input[type="date"][data-field]');
+  if (!input) return;
+  // Restore saved valid date if user blurred with a partial/invalid year (e.g. "0002-01-12")
+  if (input.value && !isValidIsoDate(input.value)) {
+    const field = input.dataset.field;
+    const semEl = input.closest('[data-sem]');
+    const sem = semEl && config.semesters.find((s) => s.id === semEl.dataset.sem);
+    const classEl = input.closest('[data-class]');
+    const cls = classEl && config.classes.find((c) => c.id === classEl.dataset.class);
+    if (field === 'sem-start' && sem) input.value = sem.start || '';
+    else if (field === 'sem-end' && sem) input.value = sem.end || '';
+    else if (field === 'cls-start-date' && cls) input.value = cls.startDate || '';
+    else if (field === 'cls-end-date' && cls) input.value = cls.endDate || '';
+  }
+}
+
 function handleSettingsChange(e) {
   const input = e.target.closest('[data-field]');
   if (!input) return;
@@ -6968,8 +8482,35 @@ function handleSettingsChange(e) {
   const cls = classEl && config.classes.find((c) => c.id === classEl.dataset.class);
   const conf = confEl && config.conferences.find((c) => c.id === confEl.dataset.conf);
   const act = set && actEl && set.activities.find((a) => a.id === actEl.dataset.act);
+  const semEl = input.closest('[data-sem]');
+  const sem = semEl && config.semesters.find((s) => s.id === semEl.dataset.sem);
 
-  if (field === 'set-name' && set) set.name = input.value.trim() || 'Untitled template';
+  const isDateField = ['sem-start', 'sem-end', 'cls-start-date', 'cls-end-date'].includes(field);
+  // Ignore intermediate browser partial years while typing (e.g. "0002-01-12" on first digit of "2027")
+  if (isDateField && input.value && !isValidIsoDate(input.value)) return;
+
+  if (field === 'sem-name' && sem) {
+    sem.name = input.value.trim() || 'Semester';
+    syncSemesterCardMetaInPlace(sem);
+  } else if (field === 'sem-start' && sem) {
+    sem.start = input.value || '';
+    if (sem.start && sem.end && sem.end < sem.start) sem.end = sem.start;
+    syncSemesterCardMetaInPlace(sem);
+  } else if (field === 'sem-end' && sem) {
+    sem.end = input.value || '';
+    if (sem.start && sem.end && sem.end < sem.start) sem.start = sem.end;
+    syncSemesterCardMetaInPlace(sem);
+  } else if (field === 'cls-start-date' && cls) {
+    expandedClassDateIds.add(cls.id);
+    cls.startDate = input.value || '';
+    if (cls.startDate && cls.endDate && cls.endDate < cls.startDate) cls.endDate = cls.startDate;
+    syncClassDatesMetaInPlace(cls);
+  } else if (field === 'cls-end-date' && cls) {
+    expandedClassDateIds.add(cls.id);
+    cls.endDate = input.value || '';
+    if (cls.startDate && cls.endDate && cls.endDate < cls.startDate) cls.startDate = cls.endDate;
+    syncClassDatesMetaInPlace(cls);
+  } else if (field === 'set-name' && set) set.name = input.value.trim() || 'Untitled template';
   else if (field === 'act-name' && act) act.name = input.value.trim() || 'Activity';
   else if (field === 'act-min' && act) act.min = Math.max(1, Math.round(Number(input.value) || 1));
   else if (field === 'cls-name' && cls) cls.name = input.value.trim() || 'Class';
@@ -6979,13 +8520,23 @@ function handleSettingsChange(e) {
     cls.durationMin = v > 0 ? v : null;
   } else if (field === 'cls-mode' && cls) {
     cls.plan.mode = input.value === 'presentations' ? 'presentations' : 'regular';
+  } else if (field === 'cls-fact-pack' && cls) {
+    cls.factPack = input.value || 'none';
+    factShuffleOffset[cls.id] = 0;
+  } else if (field === 'cls-custom-facts' && cls) {
+    cls.customFacts = String(input.value || '')
+      .split(/\r?\n/)
+      .map((s) => s.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim())
+      .filter(Boolean);
+    cls.customFactsAnchorDay = cls.customFacts.length ? Math.floor(Date.now() / 86400000) : null;
+    factShuffleOffset[cls.id] = 0;
   } else if (field === 'sconf-name' && conf) {
     conf.name = input.value.trim() || 'Senior Conference';
   } else if (field === 'sconf-start' && conf) {
     conf.start = input.value || '';
   } else return;
 
-  const structural = field === 'set-name' || field === 'act-min';
+  const structural = ['set-name', 'act-min', 'cls-fact-pack', 'cls-custom-facts'].includes(field);
   refreshAfterConfigChange({ structural });
 }
 
@@ -7544,9 +9095,21 @@ function csvCell(val) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+function historyEntryMatchesSemester(h, semId) {
+  if (!semId || semId === 'all') return true;
+  if (h.semesterId) return h.semesterId === semId;
+  const sem = (config.semesters || []).find((s) => s.id === semId);
+  if (!sem || (!sem.start && !sem.end) || !h.actualStart) return false;
+  const dk = isoDateKey(new Date(h.actualStart));
+  if (sem.start && dk < sem.start) return false;
+  if (sem.end && dk > sem.end) return false;
+  return true;
+}
+
 function getFilteredHistory() {
   return [...historyLog]
     .filter((h) => {
+      if (historySemesterFilter !== 'all' && !historyEntryMatchesSemester(h, historySemesterFilter)) return false;
       if (historyFilter !== 'all') {
         const type = h.sessionType || 'class';
         if (type !== historyFilter) return false;
@@ -7560,13 +9123,14 @@ function getFilteredHistory() {
 function exportHistoryCSV(entries) {
   if (!entries.length) return;
   const header = [
-    'Date', 'Class', 'Type', 'Actual Start', 'Actual End', 'Scheduled End', 'Drift (min)',
-    'Activity', 'Kind', 'Planned (min)', 'Actual (min)', 'Delta (min)',
+    'Date', 'Semester', 'Class', 'Type', 'Actual Start', 'Actual End', 'Scheduled End', 'Drift (min)',
+    'Activity', 'Title', 'Kind', 'Planned (min)', 'Actual (min)', 'Delta (min)',
     'QA Planned (min)', 'QA Actual (min)', 'Skipped',
   ];
   const rows = [header.join(',')];
   for (const h of entries) {
     const dateStr = h.actualStart ? isoDateKey(new Date(h.actualStart)) : '';
+    const semStr = h.semesterName || (config.semesters || []).find((s) => s.id === h.semesterId)?.name || '';
     const startStr = h.actualStart ? fmt12Date(new Date(h.actualStart)) : '';
     const endStr = h.actualEnd ? fmt12Date(new Date(h.actualEnd)) : '';
     const schedEndStr = h.scheduledEnd ? fmt12Date(new Date(h.scheduledEnd)) : '';
@@ -7580,8 +9144,8 @@ function exportHistoryCSV(entries) {
         const qaAct = a.qaActualMs != null ? (a.qaActualMs / 60000).toFixed(1) : '';
         const delta = a.talkActualMs != null ? ((a.talkActualMs / 60000) - (a.talkPlannedMin || 0)).toFixed(1) : '';
         rows.push([
-          dateStr, h.className, h.sessionType || 'presentations', startStr, endStr, schedEndStr, driftMin,
-          a.name, 'presentation', a.talkPlannedMin ?? '', talkAct, delta,
+          dateStr, semStr, h.className, h.sessionType || 'presentations', startStr, endStr, schedEndStr, driftMin,
+          a.name, a.title || '', 'presentation', a.talkPlannedMin ?? '', talkAct, delta,
           a.qaPlannedMin ?? '', qaAct, a.skipped ? 'yes' : 'no',
         ].map(csvCell).join(','));
       } else {
@@ -7591,8 +9155,8 @@ function exportHistoryCSV(entries) {
           ? ((a.actualMs / 60000) - a.plannedMin).toFixed(1)
           : '';
         rows.push([
-          dateStr, h.className, h.sessionType || 'class', startStr, endStr, schedEndStr, driftMin,
-          a.name, 'activity', planMin, actMin, delta, '', '', 'no',
+          dateStr, semStr, h.className, h.sessionType || 'class', startStr, endStr, schedEndStr, driftMin,
+          a.name, '', a.isBreak ? 'break' : 'activity', planMin, actMin, delta, '', '', 'no',
         ].map(csvCell).join(','));
       }
     }
@@ -7608,21 +9172,34 @@ function exportHistoryCSV(entries) {
 
 function renderHistory() {
   const body = $('#history-body');
-  const classNames = [...new Set(historyLog.map((h) => h.className).filter(Boolean))].sort();
+  const sems = Array.isArray(config.semesters) ? config.semesters : [];
+  if (historySemesterFilter !== 'all' && !sems.some((s) => s.id === historySemesterFilter)) {
+    historySemesterFilter = 'all';
+  }
+  const semPool = historySemesterFilter === 'all'
+    ? historyLog
+    : historyLog.filter((h) => historyEntryMatchesSemester(h, historySemesterFilter));
+  const classNames = [...new Set(semPool.map((h) => h.className).filter(Boolean))].sort();
   if (historyClassFilter !== 'all' && !classNames.includes(historyClassFilter)) {
     historyClassFilter = 'all';
   }
   const filtered = getFilteredHistory();
+  const showSemFilter = sems.length > 1 || sems.some((s) => s.start || s.end);
 
   const toolbarHTML = `
     <div class="hist-toolbar">
       <div class="hist-filters">
-        <button class="btn xs ${historyFilter === 'all' ? 'accent-outline' : 'ghost'}" data-hfilter="all">All (${historyLog.length})</button>
+        <button class="btn xs ${historyFilter === 'all' ? 'accent-outline' : 'ghost'}" data-hfilter="all">All (${semPool.length})</button>
         <button class="btn xs ${historyFilter === 'class' ? 'accent-outline' : 'ghost'}" data-hfilter="class">Classes</button>
         <button class="btn xs ${historyFilter === 'presentations' ? 'accent-outline' : 'ghost'}" data-hfilter="presentations">Presentations</button>
         <button class="btn xs ${historyFilter === 'conference' ? 'accent-outline' : 'ghost'}" data-hfilter="conference">Conferences</button>
       </div>
       <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap">
+        ${showSemFilter ? `
+          <select id="hist-sem-filter" class="in" style="min-height:1.95rem;padding:0.2rem 0.55rem;font-size:0.8rem" aria-label="Filter history by semester">
+            <option value="all" ${historySemesterFilter === 'all' ? 'selected' : ''}>All semesters</option>
+            ${sems.map((s) => `<option value="${s.id}" ${historySemesterFilter === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+          </select>` : ''}
         ${classNames.length > 1 ? `
           <select id="hist-class-filter" class="in" style="min-height:1.95rem;padding:0.2rem 0.55rem;font-size:0.8rem" aria-label="Filter history by class">
             <option value="all" ${historyClassFilter === 'all' ? 'selected' : ''}>All classes</option>
@@ -7693,7 +9270,11 @@ function renderHistory() {
     const driftMinAbs = Math.abs(Math.round(driftMs / 60000));
     const driftClass = driftMinAbs < 1 ? '' : (driftMs > 0 ? 'behind' : 'ahead');
     const driftLabel = h.sessionType === 'conference'
-      ? 'Conference'
+      ? (() => {
+          const spkCount = (h.activities || []).filter((a) => a.kind === 'presentation' && !a.skipped).length;
+          const totMin = (h.actualStart && h.actualEnd) ? Math.max(1, Math.round((h.actualEnd - h.actualStart) / 60000)) : 0;
+          return `${spkCount} speaker${spkCount === 1 ? '' : 's'}${totMin ? ` · ${fmtDriftMin(totMin)}` : ''}`;
+        })()
       : (driftMinAbs < 1 ? 'On time' : `${driftMinAbs} min ${driftMs > 0 ? 'behind' : 'ahead'}`);
     const dateLabel = h.actualStart ? new Date(h.actualStart).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) : '—';
     const rangeLabel = h.actualStart && h.actualEnd
@@ -7706,18 +9287,27 @@ function renderHistory() {
         }
         const talkStr = a.talkActualMs != null ? fmtDur(a.talkActualMs) : '—';
         const qaStr = a.qaActualMs != null ? fmtDur(a.qaActualMs) : '—';
-        return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}</span><span>Talk ${talkStr} / ${a.talkPlannedMin}m · Q&amp;A ${qaStr} / ${a.qaPlannedMin}m</span></div>`;
+        const tDelta = (a.talkActualMs != null && a.talkPlannedMin != null)
+          ? Math.round((a.talkActualMs / 60000) - a.talkPlannedMin)
+          : 0;
+        const tDeltaHTML = Math.abs(tDelta) >= 1
+          ? ` <span class="${tDelta > 0 ? 'delta-over' : 'delta-under'}">(${tDelta > 0 ? '+' : ''}${tDelta}m)</span>`
+          : '';
+        return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}${a.title ? `<span class="hist-act-title">— ${esc(a.title)}</span>` : ''}</span><span>Talk ${talkStr}/${a.talkPlannedMin}m${tDeltaHTML} · Q&amp;A ${qaStr}/${a.qaPlannedMin}m</span></div>`;
       }
       const actualMin = a.actualMs != null ? Math.round(a.actualMs / 60000) : null;
       const deltaMin = actualMin != null ? actualMin - a.plannedMin : 0;
       const deltaLabel = actualMin != null && !a.fill ? ` (${deltaMin > 0 ? '+' : ''}${deltaMin} min)` : '';
-      return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}</span><span>${a.fill ? 'Rest' : a.plannedMin + ' min planned'} &rarr; ${actualMin != null ? actualMin + ' min' : '—'}${deltaLabel}</span></div>`;
+      return `<div class="hist-act"><span class="hist-act-name">${esc(a.name)}${a.isBreak ? '<span class="hist-act-title">(Break)</span>' : ''}</span><span>${a.fill ? 'Rest' : a.plannedMin + ' min planned'} &rarr; ${actualMin != null ? actualMin + ' min' : '—'}${deltaLabel}</span></div>`;
     }).join('');
+    const semBadge = (historySemesterFilter === 'all' && sems.length > 1 && h.semesterName)
+      ? `<span class="hist-sem-tag">${esc(h.semesterName)}</span>`
+      : '';
     return `
       <div class="hist-card" data-hist="${h.id}">
         <div class="hist-head">
           <div>
-            <div class="hist-class">${esc(h.className)}</div>
+            <div class="hist-class">${esc(h.className)}${semBadge}</div>
             <div class="hist-date">${dateLabel} · ${rangeLabel}</div>
           </div>
           <div class="hist-drift ${driftClass}">${driftLabel}</div>
@@ -8048,6 +9638,7 @@ function updateQuickTimerDynamic() {
     qt.beeped = true;
     chime({ label: `${qt.label || 'Quick Timer'} · Time's up`, source: 'qt', flash: false });
     triggerVisualFlash('over', false, qt.open ? $('#qt-panel') : null);
+    if (resolvedMoodLevel() !== 'off') launchCelebration('kudos', { broadcast: false });
   }
 
   const topBtn = $('#btn-quick-timer');
@@ -8110,6 +9701,15 @@ function updateQuickTimerDynamic() {
 
   const big = $('#qt-big');
   if (big) {
+    const qtFinalTen = Boolean(
+      resolvedMoodLevel() !== 'off'
+      && prefs.finalTenPulse !== false
+      && qt.running
+      && !overdue
+      && rem > 0
+      && rem <= 10500
+    );
+    big.classList.toggle('is-final-ten', qtFinalTen);
     renderBigDur(big, Math.abs(rem), overdue ? '+' : '');
     big.classList.toggle('over', overdue);
     big.classList.toggle('warn', warning);
@@ -8212,6 +9812,8 @@ function resetAllData(e) {
   historyLog = [];
   runtime = { date: todayKey(), selected: null, byClass: {} };
   beeped.clear();
+  halfwayNoted.clear();
+  editingWelcomeNote = false;
   dismissActiveAlert(null, { stopAudio: true });
   stopVoiceListening();
   plannerUndoStack.length = 0;
@@ -8219,6 +9821,9 @@ function resetAllData(e) {
   plannerSubpanel = null;
   plannerDateKey = 'default';
   expandedTemplateIds.clear();
+  creatingSemester = false;
+  expandedClassDateIds.clear();
+  historySemesterFilter = 'all';
   qt.running = false;
   qt.editing = false;
   qt.expanded = false;
@@ -9061,6 +10666,722 @@ function renderSoundSettings() {
   updateTestSoundButton();
 }
 
+/* ================= Classroom Mood: Standby Atmosphere, Welcome Note & Celebrations ================= */
+
+const MOOD_LEVEL_OPTIONS = [
+  { id: 'off', label: 'Off' },
+  { id: 'subtle', label: 'Subtle' },
+  { id: 'festive', label: 'Festive' },
+];
+
+const STANDBY_AMBIENT_OPTIONS = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'stars', label: 'Stars' },
+  { id: 'fireflies', label: 'Fireflies' },
+  { id: 'seasonal', label: 'Seasonal' },
+  { id: 'off', label: 'Off' },
+];
+
+const STANDBY_MOOD_BANK = [
+  'Grab a seat, open your laptop, and take a breath.',
+  'Good questions make great classes — glad you’re here.',
+  'One problem at a time — ready to dive in.',
+  'Quick stretch, sip of water, and we’re rolling soon.',
+  'Curious minds ready — class starts shortly.',
+  'Fresh perspective today — let’s build something cool.',
+];
+
+const KUDOS_PHRASES = [
+  'Nice work!',
+  'Great job!',
+  'Well done!',
+  'Nailed it!',
+];
+
+let kudosIdx = 0;
+let moodBannerTimer = null;
+let displayLastViewMode = '';
+let ambientRaf = null;
+let ambientLastTs = 0;
+let ambientParticles = [];
+let ambientThemeKey = '';
+let fxRaf = null;
+let fxLastTs = 0;
+let fxParticles = [];
+
+function resolvedMoodLevel() {
+  return MOOD_LEVEL_OPTIONS.some((o) => o.id === prefs.classroomMood) ? prefs.classroomMood : 'subtle';
+}
+
+function resolvedStandbyAmbient(now = new Date()) {
+  const pref = prefs.standbyAmbient || 'auto';
+  if (pref !== 'auto') return pref;
+  const m = now.getMonth(); // 0=Jan..11=Dec
+  if (m === 11 || m <= 1) return 'seasonal'; // Winter gentle frost motes
+  if (m >= 8 && m <= 10) return 'seasonal'; // Autumn gentle drift
+  return 'fireflies';
+}
+
+function clearSessionHalfwayNotes(sessionId) {
+  for (const k of [...halfwayNoted]) {
+    if (k.includes(`${sessionId}:`)) halfwayNoted.delete(k);
+  }
+}
+
+const FACT_PACKS = [
+  {
+    id: 'cs_core',
+    name: 'Core Concepts in Computer Science',
+    short: 'Core CS',
+    tag: 'Core CS',
+    facts: [
+      'The first recorded "computer bug" was an actual moth found trapped inside a Harvard Mark II relay in 1947.',
+      'Apollo 11 landed on the Moon with roughly 4 KB of RAM and 72 KB of read-only memory — less than a single modern icon.',
+      'Binary search can locate any item among 1 billion sorted records in at most 30 comparisons.',
+      'Ada Lovelace published the first algorithm intended for a machine in 1843 — over a century before electronic computers existed.',
+      'In IEEE 754 floating-point math, 0.1 + 0.2 !== 0.3 because 0.1 is a repeating fraction in base 2.',
+      'Grace Hopper built the first compiler in 1952 — colleagues initially doubted computers could translate human-like code.',
+      'The very first ARPANET message in 1969 was supposed to be "LOGIN", but the system crashed after sending just "LO".',
+      'A modern CPU executes billions of cycles per second, yet waiting on main RAM can still take 200+ cycles — that’s why caches matter.',
+      'Alan Turing proved in 1936 that no program can decide whether every arbitrary program will halt or loop forever.',
+      'Edsger Dijkstra invented his famous shortest-path algorithm in about 20 minutes while sitting at an Amsterdam café.',
+      'UTF-8 was designed on a placemat in 1992 so that every classic ASCII file is automatically valid UTF-8.',
+      'Unix time counts seconds since January 1, 1970 — signed 32-bit systems overflow this counter in January 2038.',
+      'Tony Hoare invented Quicksort in 1959 while trying to look up words faster for a Russian-to-English translator.',
+      'Linus Torvalds built the first working version of Git in about 10 days after a licensing change hit Linux kernel development.',
+      'The phrase "Hello, World!" debuted in Brian Kernighan’s 1972 tutorial for the B programming language.',
+      'Python was named after the BBC comedy series Monty Python’s Flying Circus — not the snake.',
+      'Zero-based array indexing (arr[0]) exists because index i directly represents the memory offset base + i × element_size.',
+      'No lossless compression algorithm can shrink every possible file — the pigeonhole principle makes it mathematically impossible.',
+      'Every time you visit an HTTPS site, your browser uses modular arithmetic and prime-number hardness to agree on a secret key.',
+      'ENIAC (1945) weighed 30 tons, used nearly 18,000 vacuum tubes, and could be reprogrammed only by physically rewiring cables.',
+      'Douglas Engelbart’s 1968 "Mother of All Demos" introduced the computer mouse, hypertext, video calls, and collaborative editing in one talk.',
+      'A hash table achieves O(1) average lookup by turning keys into array indices — unless too many collisions pile up.',
+      'Recursion works because the CPU call stack saves each function’s local variables and return address automatically.',
+      'One byte became 8 bits largely because IBM’s System/360 standardized 8-bit character encoding in 1964.',
+      'Unicode now encodes over 150,000 characters across 160+ scripts — plus every emoji on your phone.',
+      'An O(2^n) algorithm on just n = 64 steps would take centuries at 1 billion ops/sec, while O(n²) finishes in microseconds.',
+      'Whether P = NP is still unsolved — a proof in either direction carries a $1,000,000 Clay Millennium Prize.',
+      'Parity bits and Hamming codes let hardware detect and fix single-bit memory flips caused by cosmic rays.',
+      'Tim Berners-Lee published the world’s first webpage in 1990 on a NeXT computer with a sticker reading "Do not power down."',
+      'Modern smartphone chips pack over 15 billion transistors into a fingernail-sized die — smaller features than many viruses.',
+      'Rubber-duck debugging works because explaining code line by line forces your brain out of mental autopilot.',
+      'An ASCII lowercase letter differs from its uppercase twin by just a single bit (bit 5: 32 in decimal).',
+      'Two’s complement lets CPUs add and subtract positive and negative integers using the exact same adder circuit.',
+      'TCP guarantees reliable delivery over unreliable networks using sequence numbers, acknowledgments, and automatic retransmissions.',
+      'Merge sort’s O(n log n) guarantee comes from divide-and-conquer: splitting in half takes log₂(n) levels, merging takes O(n).',
+      'Boolean algebra was published by George Boole in 1854 — 83 years before Claude Shannon linked it to digital circuits in his master’s thesis.',
+    ],
+  },
+  {
+    id: 'data_science',
+    name: 'Intermediate Data Science',
+    short: 'Data Science',
+    tag: 'Data Science',
+    facts: [
+      'Anscombe’s Quartet shows four wildly different datasets that share the exact same mean, variance, correlation, and regression line — always plot your data!',
+      'William Sealy Gosset published the Student’s t-test under a pseudonym in 1908 because Guinness Brewery forbade employees from publishing trade secrets.',
+      'In WWII, statistician Abraham Wald realized armor belonged where returning bombers had NO bullet holes — classic survivorship bias.',
+      'Simpson’s Paradox can flip a trend completely when groups are combined, famously seen in 1973 UC Berkeley graduate admissions data.',
+      'John Snow’s 1854 dot map of London cholera cases traced the outbreak to a single Broad Street water pump, founding modern epidemiology.',
+      'Florence Nightingale’s 1858 polar-area "coxcomb" chart proved sanitation caused far more military deaths than combat, transforming hospital policy.',
+      'Goodhart’s Law: "When a measure becomes a target, it ceases to be a good measure."',
+      'In a room of just 23 people, there is already a greater than 50% chance that two share a birthday.',
+      'Charles Minard’s 1869 chart of Napoleon’s Russian campaign encodes six variables on one 2D graphic: army size, location, direction, date, and temperature.',
+      'George Box’s famous aphorism: "All models are wrong, but some are useful."',
+      'Data leakage happens when test-set info sneaks into training — even scaling features before a train/test split inflates validation scores.',
+      'The Netflix Prize awarded $1M for a 10% RMSE boost, yet the winning mega-ensemble never shipped in full because of engineering complexity.',
+      'Benford’s Law predicts ~30.1% of naturally occurring numbers begin with the digit 1 — auditors use it to spot fabricated financial records.',
+      'Always compare mean and median: a single billionaire walking into a coffee shop skyrockets the mean income while the median barely budges.',
+      'Test 20 random hypotheses at α = 0.05 and you should expect 1 false positive purely by chance — multiple-testing corrections matter.',
+      'Rainbow colormaps create false visual edges and fail colorblind readers; perceptually uniform palettes like Viridis preserve true magnitudes.',
+      'William Playfair invented the line chart, bar chart (1786), and pie chart (1801) to visualize national trade balances.',
+      'The Datasaurus Dozen proves a T-Rex, a star, and a circle can all have identical summary statistics to two decimal places.',
+      'In high dimensions, nearly all points lie near the outer shell of a hypersphere — the curse of dimensionality breaks naive distance metrics.',
+      'A 95% confidence interval does NOT mean a 95% probability that this specific interval holds the truth; it describes the procedure’s long-run capture rate.',
+      'High accuracy can hide a useless classifier: predicting "not fraud" 100% of the time scores 99.9% accuracy when fraud is 0.1% of transactions.',
+      'Cross-validation estimates out-of-sample error far better than training score, which can hit 100% simply by memorizing noise.',
+      'The Central Limit Theorem explains why averages of many independent random variables approach a bell curve — even when the raw data isn’t normal.',
+      'Berkson’s Paradox creates fake negative correlations inside filtered samples (like hospitalized patients or admitted students).',
+      'Regression to the mean explains why an extreme performance is usually followed by a more average one — even when no intervention did anything.',
+      'Data scientists often spend 60–80% of a project cleaning, joining, and validating messy data before a single model is fit.',
+      'Truncating a bar chart’s y-axis exaggerates tiny differences into dramatic cliffs — bar lengths should start at zero.',
+      'L1 (Lasso) regularization drives irrelevant coefficients to exact zero for automatic feature selection; L2 (Ridge) shrinks correlated weights smoothly.',
+      'Base-rate neglect fools intuition: even a 99% accurate test for a 1-in-10,000 condition produces mostly false positives.',
+      'Random forests reduce variance by averaging decorrelated decision trees trained on bootstrapped samples and random feature subsets.',
+      'Simpson’s Paradox and omitted-variable bias are reminders that correlation in observational data rarely equals causation.',
+      'Edward Tufte’s "data-ink ratio" urges cutting chartjunk so every pixel communicates actual data.',
+      'A/B tests peeked at repeatedly without sequential correction dramatically inflate false-positive rates.',
+      'Ecological fallacy occurs when you assume a group-level correlation holds true for every individual inside the group.',
+      'Stratified train/test splits preserve class proportions so rare categories don’t accidentally vanish from your validation fold.',
+      'Log-transforming right-skewed variables (like prices or web traffic) often turns multiplicative relationships into clean linear patterns.',
+    ],
+  },
+  {
+    id: 'math_logic',
+    name: 'Math & Logic',
+    short: 'Math & Logic',
+    tag: 'Math & Logic',
+    facts: [
+      'Leonhard Euler founded graph theory in 1736 by proving you cannot cross all seven bridges of Königsberg exactly once.',
+      'There are infinitely many prime numbers — Euclid’s 2,300-year-old proof by contradiction still fits in five lines.',
+      'In the Monty Hall problem, switching doors doubles your chance of winning from 1/3 to 2/3.',
+      'Euler’s identity e^(iπ) + 1 = 0 links five fundamental constants of mathematics in one equation.',
+      'The pigeonhole principle guarantees that in any city of over 1 million people, at least two share the exact same number of hairs on their head.',
+      'Shuffling a standard 52-card deck produces 52! (~8×10⁶⁷) orders — almost certainly an arrangement never seen before in history.',
+      'A Möbius strip has only one side and one boundary edge — cut it lengthwise down the middle and it stays a single loop.',
+      'The Four Color Theorem (every planar map needs at most 4 colors) was the first major theorem proved with heavy computer assistance in 1976.',
+      '0.999… repeating forever is not merely "close" to 1 — it is mathematically equal to 1.',
+      'The sum of the first n odd numbers always equals n² (1 + 3 + 5 + 7 = 4² = 16).',
+      'Georg Cantor proved there are strictly larger sizes of infinity — the real numbers cannot be listed like the integers.',
+      'Folding a piece of paper 42 times would theoretically reach the Moon — exponential growth outruns human intuition fast.',
+      'Fibonacci ratios converge to the golden ratio φ ≈ 1.618, showing up in sunflower spirals and pine cones.',
+      'Benford’s Law also applies to powers of 2, Fibonacci numbers, and river lengths worldwide.',
+      'A regular icosahedron has 20 triangular faces and is one of only five possible Platonic solids in 3D space.',
+      'Kurt Gödel showed in 1931 that any consistent axiom system rich enough for arithmetic contains true statements it cannot prove.',
+    ],
+  },
+  {
+    id: 'learning_science',
+    name: 'Learning & Focus Science',
+    short: 'Learning',
+    tag: 'Study Tip',
+    facts: [
+      'Testing yourself (active recall) builds far stronger long-term memory than re-reading notes or highlighting.',
+      'Spacing study across three 20-minute sessions beats a single 60-minute cramming session every time.',
+      'Explaining a concept out loud to a classmate (the protégé effect) immediately reveals hidden gaps in your understanding.',
+      'Short 5-minute breaks let your brain shift into "diffuse mode," often unlocking bugs or proofs you were stuck on.',
+      'Sleep isn’t lost study time — your hippocampus actively replays and consolidates new problem-solving patterns overnight.',
+      'Interleaving related problem types feels harder during practice, yet leads to significantly higher exam transfer.',
+      'Struggling with a problem for 5 minutes before checking hints strengthens retention even if you don’t solve it immediately.',
+      'Writing key ideas in your own words forces deeper encoding than copying slides verbatim.',
+      'Working memory holds only about 4 chunks at once — sketching diagrams offloads mental clutter so you can reason clearly.',
+      'Context-switching to check a phone message can take several minutes of cognitive recovery to regain deep focus.',
+      'Making a prediction before running code turns every execution into an experiment that rewires intuition faster.',
+      'Dual coding — pairing a small visual sketch with a concise formula — gives your memory two independent retrieval paths.',
+      'Errors followed by immediate corrective feedback produce stronger learning than getting an easy question right the first time.',
+      'Teaching your "future self" with clean variable names and short comments is one of the fastest ways to clarify your own logic.',
+      'Reviewing today’s hardest concept for just 3 minutes tonight dramatically flattens the forgetting curve.',
+      'Asking "why does this fail on edge cases?" builds deeper mastery than only checking the happy path.',
+    ],
+  },
+];
+
+function factPackById(id) {
+  return FACT_PACKS.find((p) => p.id === id) || null;
+}
+
+function classFactPool(cls) {
+  if (!cls) return [];
+  const items = [];
+  const custom = Array.isArray(cls.customFacts) ? cls.customFacts.filter(Boolean) : [];
+  custom.forEach((text) => items.push({ text, tag: 'Class Fact', isCustom: true }));
+  const pack = factPackById(cls.factPack);
+  if (pack) {
+    pack.facts.forEach((text) => items.push({ text, tag: pack.tag, isCustom: false }));
+  }
+  return items;
+}
+
+// Deterministic seeded shuffle per class so every meeting shows a fresh unseen
+// fact across the whole semester with zero repeats until the entire pool cycles!
+function pickFactForClass(cls, nowMs = Date.now()) {
+  const pool = classFactPool(cls);
+  if (!pool.length) return null;
+
+  // Deterministic hash seed from class ID
+  let seed = 2166136261;
+  const idStr = String(cls.id || cls.name || 'cls');
+  for (let i = 0; i < idStr.length; i++) {
+    seed ^= idStr.charCodeAt(i);
+    seed = Math.imul(seed, 16777619);
+  }
+  const order = pool.map((_, i) => i);
+  // Keep custom facts in the first block (shuffled among themselves) so pasted syllabus facts show up right away
+  const customLen = pool.filter((x) => x.isCustom).length;
+  const shuffleSlice = (start, end, s0) => {
+    let s = s0 >>> 0;
+    for (let i = end - 1; i > start; i--) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      const j = start + (s % (i - start + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    return s;
+  };
+  let nextS = seed >>> 0;
+  if (customLen > 1) nextS = shuffleSlice(0, customLen, nextS);
+  if (pool.length - customLen > 1) shuffleSlice(customLen, pool.length, nextS ^ 0x9e3779b9);
+
+  // Use calendar day index (anchored to when custom facts were added, if present)
+  // + manual shuffle button offset so pasted syllabus facts appear first immediately
+  // and every class day gets a fresh unseen fact across the whole semester!
+  const dayNum = Math.floor(nowMs / 86400000);
+  const anchor = (customLen > 0 && Number.isFinite(cls.customFactsAnchorDay)) ? cls.customFactsAnchorDay : 0;
+  const offset = factShuffleOffset[cls.id] || 0;
+  const idx = (((dayNum - anchor) + offset) % order.length + order.length) % order.length;
+  return { ...pool[order[idx]], index: idx, total: pool.length };
+}
+
+function computeStandbyDisplay(session, termSt, nowMs = Date.now()) {
+  if (resolvedMoodLevel() === 'off' || prefs.standbyMessage === false) return { fact: null, moodLine: '', isPreTerm: false };
+  const isCls = session && session.kind === 'class';
+  const now = new Date(nowMs);
+  const dow = now.getDay();
+  const semName = termSt?.bounds?.sem?.name || activeSemester()?.name || '';
+  const isPreTerm = Boolean(termSt && termSt.phase === 'upcoming');
+  const isBreak = Boolean(termSt && termSt.phase === 'break');
+
+  const fact = isCls ? pickFactForClass(session.data, nowMs) : null;
+  if (fact) {
+    // Pair milestone tag subtly on special weeks, otherwise show the clean course fact!
+    let moodLine = '';
+    if (isBreak && termSt.breakObj) moodLine = `Enjoy ${termSt.breakObj.name} — recharge and come back fresh!`;
+    else if (termSt && termSt.weekNum === 1) moodLine = `Welcome to ${semName || 'the new term'}!`;
+    else if (termSt && termSt.totalWeeks && termSt.weekNum === termSt.totalWeeks) moodLine = 'Final week of classes — finish strong!';
+    return { fact, moodLine, isPreTerm };
+  }
+
+  // No fact pack / custom facts set — keep standby messages strictly time-aware!
+  if (isBreak && termSt.breakObj) {
+    return { fact: null, moodLine: `Enjoy ${termSt.breakObj.name} — recharge and come back fresh!`, isPreTerm: false };
+  }
+  if (isPreTerm) {
+    const startStr = termSt.nextMs
+      ? new Date(termSt.nextMs).toLocaleDateString([], { month: 'short', day: 'numeric' })
+      : '';
+    return {
+      fact: null,
+      moodLine: `${semName || 'Next term'} begins${startStr ? ` ${startStr}` : ' soon'} — enjoy the break!`,
+      isPreTerm: true,
+    };
+  }
+  if (termSt && termSt.weekNum != null) {
+    if (termSt.weekNum === 1) return { fact: null, moodLine: `Welcome to ${semName || 'the new term'} — great to have everyone here!`, isPreTerm: false };
+    if (termSt.totalWeeks && termSt.weekNum === termSt.totalWeeks) return { fact: null, moodLine: 'Final week of classes — let’s finish strong!', isPreTerm: false };
+    if (termSt.totalWeeks && termSt.totalWeeks >= 6 && termSt.weekNum === Math.ceil(termSt.totalWeeks / 2)) {
+      return { fact: null, moodLine: 'Halfway through the semester — keep the momentum going!', isPreTerm: false };
+    }
+  }
+
+  // Only show passing-period prompts when class is actually starting soon today (within 4 hours)
+  const nextMs = isCls ? findNextMeetingStart(session.data, nowMs) : null;
+  const startsSoon = nextMs != null && (nextMs - nowMs) <= 4 * 3600000;
+  if (!startsSoon) {
+    if (dow === 5) return { fact: null, moodLine: 'Happy Friday — have a great weekend!', isPreTerm: false };
+    return { fact: null, moodLine: '', isPreTerm: false };
+  }
+  if (dow === 5) return { fact: null, moodLine: 'Happy Friday — one last great session before the weekend!', isPreTerm: false };
+  if (dow === 1) return { fact: null, moodLine: 'Happy Monday — grab a seat and settle in.', isPreTerm: false };
+  const daySeed = Math.floor(nowMs / 86400000) + (session?.data?.name || '').length;
+  return { fact: null, moodLine: STANDBY_MOOD_BANK[daySeed % STANDBY_MOOD_BANK.length], isPreTerm: false };
+}
+
+function computeDoneSignOff(session, nowMs = Date.now()) {
+  if (resolvedMoodLevel() === 'off') return '';
+  const now = new Date(nowMs);
+  if (session.kind === 'conference') return 'Fantastic presentations — thank you everyone!';
+  if (now.getDay() === 5) return 'Great session — have an awesome weekend!';
+  const nextMs = findNextMeetingStart(session.data, nowMs + 60000);
+  if (nextMs != null) {
+    const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return +d; };
+    const diffDays = Math.round((startOfDay(nextMs) - startOfDay(nowMs)) / 86400000);
+    if (diffDays === 1) return 'Great work today — see you tomorrow!';
+    if (diffDays > 1 && diffDays <= 6) return `Nice work today — see you ${DAY_NAMES[new Date(nextMs).getDay()]}!`;
+  }
+  return 'Great session — have a wonderful rest of your day!';
+}
+
+function renderStandbyMoodHTML(session, termSt, nowMs = Date.now()) {
+  const isCls = session && session.kind === 'class';
+  const note = isCls ? (session.data.welcomeNote || '').trim() : '';
+  const { fact, moodLine } = computeStandbyDisplay(session, termSt, nowMs);
+  const showTools = isCls && resolvedMoodLevel() !== 'off' && prefs.standbyMessage !== false;
+  const showAddNoteBtn = showTools && !note && !editingWelcomeNote;
+  const showPickFactsBtn = showTools && !fact && !editingWelcomeNote;
+
+  if (!fact && !moodLine && !note && !editingWelcomeNote && !showAddNoteBtn) return '';
+
+  let noteHTML = '';
+  if (isCls && editingWelcomeNote) {
+    noteHTML = `
+      <div class="standby-welcome-form">
+        <input id="standby-welcome-in" class="in" type="text" maxlength="120" value="${esc(note)}" placeholder="e.g. Open Canvas → Lab 4 · Work in pairs" aria-label="Welcome note">
+        ${note ? '<button type="button" id="btn-clear-welcome" class="btn xs ghost">Clear</button>' : ''}
+        <button type="button" id="btn-save-welcome" class="btn xs accent-outline">Save</button>
+      </div>`;
+  } else if (note) {
+    noteHTML = `
+      <button type="button" id="btn-edit-welcome" class="standby-welcome-pill" title="Click to edit or clear welcome note">
+        <span>${esc(note)}</span>
+        ${ICO.edit}
+      </button>`;
+  }
+
+  const quickPillsHTML = (showAddNoteBtn || showPickFactsBtn) ? `
+    <div class="standby-quick-pills">
+      ${showAddNoteBtn ? '<button type="button" id="btn-edit-welcome" class="standby-welcome-add" title="Add an on-stage prep note for students walking in">+ Add welcome note</button>' : ''}
+      ${showPickFactsBtn ? '<button type="button" id="btn-open-class-facts" class="standby-welcome-add" title="Pick a subject fact pack (Core CS, Data Science) or paste your own">+ Add class facts</button>' : ''}
+    </div>` : '';
+
+  const factHTML = fact ? `
+    <div class="standby-fact-row">
+      <span class="standby-fact-tag">${esc(fact.tag)}</span>
+      <span class="standby-fact-text">${esc(fact.text)}</span>
+      <span class="standby-fact-actions">
+        ${fact.total > 1 ? `<button type="button" id="btn-next-fact" class="standby-fact-btn" title="Show another fact (${fact.total} in pool)" aria-label="Next fact">${ICO.rotateCcw}</button>` : ''}
+        <button type="button" id="btn-open-class-facts" class="standby-fact-btn" title="Change subject pack or edit custom facts" aria-label="Edit class facts">${ICO.sliders}</button>
+      </span>
+    </div>` : '';
+
+  return `
+    <div class="standby-mood-wrap">
+      ${noteHTML}
+      ${factHTML}
+      ${moodLine ? `<div class="standby-mood-line"><span class="standby-mood-dot" aria-hidden="true"></span><span>${esc(moodLine)}</span></div>` : ''}
+      ${quickPillsHTML}
+    </div>`;
+}
+
+function buildDisplayStandbyMoodHTML() {
+  const session = currentSession();
+  if (!session) return '';
+  const rt = rtFor(session.id);
+  if (rt.index !== -1 || rt.done) return '';
+  const nowMs = Date.now();
+  const termSt = session.kind === 'class' ? classTermStatus(session.data, nowMs) : null;
+  if (termSt && termSt.phase === 'ended') return '';
+  const note = session.kind === 'class' ? (session.data.welcomeNote || '').trim() : '';
+  const { fact, moodLine } = computeStandbyDisplay(session, termSt, nowMs);
+  if (!note && !fact && !moodLine) return '';
+  return [
+    note ? `<div class="standby-welcome-pill"><span>${esc(note)}</span></div>` : '',
+    fact ? `<div class="standby-fact-row"><span class="standby-fact-tag">${esc(fact.tag)}</span><span class="standby-fact-text">${esc(fact.text)}</span></div>` : '',
+    moodLine ? `<div class="standby-mood-line"><span class="standby-mood-dot" aria-hidden="true"></span><span>${esc(moodLine)}</span></div>` : '',
+  ].filter(Boolean).join('');
+}
+
+function showMoodBanner(text, durationMs = 4500, { broadcast = false } = {}) {
+  const el = $('#mood-banner');
+  if (!el || !text) return;
+  el.innerHTML = `${ICO.sparkles}<span>${esc(text)}</span>`;
+  el.classList.remove('hidden');
+  clearTimeout(moodBannerTimer);
+  moodBannerTimer = setTimeout(() => el.classList.add('hidden'), durationMs);
+  if (broadcast && !IS_DISPLAY && displayChannel && !previewMode.active) {
+    displayChannel.postMessage({ type: 'mood-banner', text, duration: durationMs });
+  }
+}
+
+function playKudosChime() {
+  if (!prefs.sound || IS_DISPLAY) return;
+  try {
+    const { ctx, out } = ensureAudioBus();
+    const vol = resolvedSoundVolume() * 0.24;
+    const t0 = ctx.currentTime + 0.01;
+    // Soft uplifting major triad arpeggio (C5-E5-G5-C6)
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t0 + idx * 0.065);
+      gain.gain.setValueAtTime(0.0001, t0 + idx * 0.065);
+      gain.gain.exponentialRampToValueAtTime(vol, t0 + idx * 0.065 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + idx * 0.065 + 0.42);
+      osc.connect(gain).connect(out);
+      osc.start(t0 + idx * 0.065);
+      osc.stop(t0 + idx * 0.065 + 0.45);
+    });
+  } catch { /* audio unavailable */ }
+}
+
+function moodPaletteColors() {
+  const pal = resolvedBarPalette();
+  const cols = [pal.ui.a, pal.ui.b, pal.ui.c];
+  pal.tones.forEach((t) => { cols.push(t[0], t[1]); });
+  cols.push(prefs.theme === 'light' ? '#f59e0b' : '#fde68a');
+  return [...new Set(cols)];
+}
+
+function launchCelebration(kind = 'finish', { broadcast = true, sound = false, bannerText = '' } = {}) {
+  const level = resolvedMoodLevel();
+  if (kind !== 'test' && level === 'off') return;
+  if (bannerText) showMoodBanner(bannerText, 2400, { broadcast: false });
+  if (sound) playKudosChime();
+  if (broadcast && !IS_DISPLAY && displayChannel && !previewMode.active) {
+    displayChannel.postMessage({ type: 'fx', kind, bannerText });
+  }
+  if (prefersReducedMotion()) return;
+
+  const canvas = $('#fx-canvas');
+  if (!canvas) return;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+
+  const colors = moodPaletteColors();
+  const festive = level === 'festive' || kind === 'test';
+  const count = kind === 'kudos' ? (festive ? 54 : 34) : (festive ? 92 : 52);
+
+  for (let i = 0; i < count; i++) {
+    const isRibbon = Math.random() < 0.62;
+    let x;
+    let y;
+    let vx;
+    let vy;
+    if (kind === 'kudos') {
+      // Fountain burst from upper-center so it never obscures countdown digits
+      x = w * (0.35 + Math.random() * 0.3);
+      y = h * (0.28 + Math.random() * 0.14);
+      const ang = -Math.PI / 2 + (Math.random() - 0.5) * 1.9;
+      const spd = 140 + Math.random() * 240;
+      vx = Math.cos(ang) * spd;
+      vy = Math.sin(ang) * spd - 60;
+    } else {
+      // Dual corner celebratory launchers
+      const leftSide = i % 2 === 0;
+      x = leftSide ? w * (0.04 + Math.random() * 0.1) : w * (0.86 + Math.random() * 0.1);
+      y = h * (0.76 + Math.random() * 0.14);
+      const baseAng = leftSide ? -1.08 : -(Math.PI - 1.08);
+      const ang = baseAng + (Math.random() - 0.5) * 0.65;
+      const spd = 380 + Math.random() * 340;
+      vx = Math.cos(ang) * spd;
+      vy = Math.sin(ang) * spd;
+    }
+    fxParticles.push({
+      x,
+      y,
+      vx,
+      vy,
+      size: isRibbon ? (5 + Math.random() * 5.5) : (2.6 + Math.random() * 3.2),
+      aspect: isRibbon ? (0.45 + Math.random() * 0.35) : 1,
+      rot: Math.random() * Math.PI * 2,
+      vrot: (Math.random() - 0.5) * 8,
+      wobble: Math.random() * Math.PI * 2,
+      color: colors[i % colors.length],
+      ribbon: isRibbon,
+      age: 0,
+      life: (kind === 'kudos' ? 1.9 : 2.7) + Math.random() * 0.8,
+    });
+  }
+
+  if (!fxRaf) {
+    fxLastTs = 0;
+    fxRaf = requestAnimationFrame(paintFxParticles);
+  }
+}
+
+function paintFxParticles(ts) {
+  fxRaf = null;
+  const canvas = $('#fx-canvas');
+  if (!canvas) { fxParticles = []; return; }
+  const dt = fxLastTs ? Math.min(0.05, (ts - fxLastTs) / 1000) : 0.016;
+  fxLastTs = ts;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = canvas.width / dpr;
+  const h = canvas.height / dpr;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) { fxParticles = []; return; }
+
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const alive = [];
+  for (const p of fxParticles) {
+    p.age += dt;
+    if (p.age >= p.life) continue;
+    p.vy += 420 * dt; // soft gravity
+    p.vx *= Math.pow(0.55, dt); // gentle air drag
+    p.vy *= Math.pow(0.75, dt);
+    p.wobble += dt * 5.5;
+    p.x += (p.vx + Math.sin(p.wobble) * 18) * dt;
+    p.y += p.vy * dt;
+    p.rot += p.vrot * dt;
+
+    const fade = p.age > p.life * 0.65 ? Math.max(0, 1 - (p.age - p.life * 0.65) / (p.life * 0.35)) : 1;
+    ctx.save();
+    ctx.globalAlpha = fade * 0.9;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.fillStyle = p.color;
+    if (p.ribbon) {
+      const rw = p.size;
+      const rh = p.size * p.aspect * (0.45 + 0.55 * Math.abs(Math.cos(p.wobble)));
+      ctx.fillRect(-rw / 2, -rh / 2, rw, rh);
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    alive.push(p);
+  }
+  ctx.restore();
+  fxParticles = alive;
+
+  if (fxParticles.length) {
+    fxRaf = requestAnimationFrame(paintFxParticles);
+  } else {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+}
+
+function triggerKudos() {
+  if (resolvedMoodLevel() === 'off') return;
+  const phrase = KUDOS_PHRASES[kudosIdx % KUDOS_PHRASES.length];
+  kudosIdx += 1;
+  const btn = $('#btn-kudos');
+  if (btn) {
+    btn.classList.add('is-pop');
+    setTimeout(() => btn.classList.remove('is-pop'), 500);
+  }
+  launchCelebration('kudos', { broadcast: true, sound: true, bannerText: phrase });
+}
+
+function shouldRunStandbyAmbient() {
+  if (document.visibilityState === 'hidden') return false;
+  if (prefersReducedMotion()) return false;
+  if (resolvedMoodLevel() === 'off') return false;
+  if (resolvedStandbyAmbient() === 'off') return false;
+  if (IS_DISPLAY) return displayLastViewMode === 'pre';
+  const session = currentSession();
+  if (!session) return false;
+  const rt = rtFor(session.id);
+  return rt.index === -1 && !rt.done;
+}
+
+function seedAmbientParticles(w, h, mode) {
+  const count = resolvedMoodLevel() === 'festive' ? 36 : 24;
+  const isLight = prefs.theme === 'light';
+  const pal = resolvedBarPalette();
+  const month = new Date().getMonth();
+  const isWinter = month === 11 || month <= 1;
+  const colors = mode === 'seasonal'
+    ? (isWinter
+      ? (isLight ? ['#38bdf8', '#6366f1', '#94a3b8'] : ['#e0f2fe', '#bae6fd', '#ffffff'])
+      : (isLight ? ['#d97706', '#ea580c', '#b45309'] : ['#fbbf24', '#fb923c', '#f59e0b']))
+    : mode === 'stars'
+      ? (isLight ? [pal.ui.a, pal.ui.b, '#64748b'] : ['#ffffff', '#e2e8f0', pal.ui.b])
+      : [pal.ui.a, pal.ui.b, pal.ui.c];
+
+  ambientParticles = [];
+  for (let i = 0; i < count; i++) {
+    ambientParticles.push({
+      x: Math.random() * w,
+      y: Math.random() * h,
+      r: mode === 'stars' ? (1.1 + Math.random() * 1.6) : (1.8 + Math.random() * 2.6),
+      vx: mode === 'seasonal' ? ((Math.random() - 0.5) * 10) : ((Math.random() - 0.5) * 7),
+      vy: mode === 'seasonal' ? (8 + Math.random() * 12) : (mode === 'fireflies' ? -(4 + Math.random() * 8) : -(1.5 + Math.random() * 3.5)),
+      phase: Math.random() * Math.PI * 2,
+      speed: 0.6 + Math.random() * 1.2,
+      alpha: (isLight ? 0.14 : 0.16) + Math.random() * (isLight ? 0.18 : 0.24),
+      color: colors[i % colors.length],
+    });
+  }
+}
+
+function syncStandbyAmbientLoop() {
+  const canvas = $('#ambient-canvas');
+  if (!canvas) return;
+  const active = shouldRunStandbyAmbient();
+  canvas.classList.toggle('is-visible', active);
+  if (!active) {
+    if (ambientRaf) {
+      cancelAnimationFrame(ambientRaf);
+      ambientRaf = null;
+    }
+    return;
+  }
+  if (!ambientRaf) {
+    ambientLastTs = 0;
+    ambientRaf = requestAnimationFrame(paintStandbyAmbient);
+  }
+}
+
+function paintStandbyAmbient(ts) {
+  ambientRaf = null;
+  if (!shouldRunStandbyAmbient()) {
+    $('#ambient-canvas')?.classList.remove('is-visible');
+    return;
+  }
+  const canvas = $('#ambient-canvas');
+  if (!canvas) return;
+  const dt = ambientLastTs ? Math.min(0.05, (ts - ambientLastTs) / 1000) : 0.016;
+  ambientLastTs = ts;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const rw = Math.round(w * dpr);
+  const rh = Math.round(h * dpr);
+  if (canvas.width !== rw || canvas.height !== rh) {
+    canvas.width = rw;
+    canvas.height = rh;
+  }
+
+  const mode = resolvedStandbyAmbient();
+  const tKey = `${mode}|${resolvedBarPalette().id}|${prefs.theme}|${resolvedMoodLevel()}`;
+  if (tKey !== ambientThemeKey || !ambientParticles.length) {
+    ambientThemeKey = tKey;
+    seedAmbientParticles(w, h, mode);
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  for (const p of ambientParticles) {
+    p.phase += dt * p.speed;
+    p.x += (p.vx + Math.sin(p.phase) * 5) * dt;
+    p.y += p.vy * dt;
+    if (p.x < -12) p.x = w + 12;
+    if (p.x > w + 12) p.x = -12;
+    if (p.y < -12) p.y = h + 12;
+    if (p.y > h + 12) p.y = -12;
+
+    const twinkle = 0.55 + 0.45 * Math.sin(p.phase * 1.4);
+    ctx.globalAlpha = p.alpha * twinkle;
+    ctx.fillStyle = p.color;
+    if (mode === 'fireflies') {
+      ctx.shadowColor = p.color;
+      ctx.shadowBlur = 10;
+    } else {
+      ctx.shadowBlur = 0;
+    }
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  ambientRaf = requestAnimationFrame(paintStandbyAmbient);
+}
+
+function renderClassroomMoodSettings() {
+  const lvlEl = $('#mood-level-picker');
+  if (lvlEl) {
+    const cur = resolvedMoodLevel();
+    lvlEl.innerHTML = MOOD_LEVEL_OPTIONS.map((opt) => `
+      <button type="button" class="speed-opt ${cur === opt.id ? 'active' : ''}" data-mood-level="${opt.id}" role="radio" aria-checked="${cur === opt.id}">
+        ${esc(opt.label)}
+      </button>`).join('');
+  }
+  const ambEl = $('#standby-ambient-picker');
+  if (ambEl) {
+    const curAmb = prefs.standbyAmbient || 'auto';
+    ambEl.innerHTML = STANDBY_AMBIENT_OPTIONS.map((opt) => `
+      <button type="button" class="speed-opt ${curAmb === opt.id ? 'active' : ''}" data-standby-ambient="${opt.id}" role="radio" aria-checked="${curAmb === opt.id}">
+        ${esc(opt.label)}
+      </button>`).join('');
+  }
+}
+
 /* ================= Top Bar & Theme ================= */
 
 function updateSoundButton() {
@@ -9123,6 +11444,7 @@ function switchToSessionById(sessionId) {
   stopVoiceListening();
   dismissActiveAlert('main');
   inlineIntroEdit = false;
+  editingWelcomeNote = false;
   plannerSubpanel = null;
   expandedGroupNotes.clear();
   selectedApplyTargets.clear();
@@ -9167,7 +11489,12 @@ function init() {
   applyDisplayPrefs();
   document.body.classList.toggle('dim-fs', prefs.dimFs);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') ensureBarShaderLoop();
+    if (document.visibilityState === 'visible') {
+      ensureBarShaderLoop();
+      syncStandbyAmbientLoop();
+    } else {
+      syncStandbyAmbientLoop();
+    }
   });
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {
@@ -9208,6 +11535,8 @@ function init() {
       displayChannel.onmessage = (e) => {
         if (e.data && (e.data.type === 'state' || e.data.type === 'clock')) renderDisplayMirror(e.data);
         else if (e.data && e.data.type === 'flash') triggerVisualFlash(e.data.kind, false);
+        else if (e.data && e.data.type === 'fx') launchCelebration(e.data.kind || 'finish', { broadcast: false, bannerText: e.data.bannerText || '' });
+        else if (e.data && e.data.type === 'mood-banner') showMoodBanner(e.data.text, e.data.duration || 4500, { broadcast: false });
       };
       displayChannel.postMessage({ type: 'hello' });
     }
@@ -9351,6 +11680,21 @@ function init() {
       qtSetDuration(Number(e.target.value) || 5, { autoStart: true });
     }
   });
+  $('#btn-conferences')?.addEventListener('click', () => openConferences());
+  $('#btn-close-conferences')?.addEventListener('click', closeConferences);
+  $('#conferences-overlay')?.addEventListener('click', (e) => {
+    if (e.target === $('#conferences-overlay')) closeConferences();
+  });
+  $('#conferences-body')?.addEventListener('click', handleConferencesClick);
+  $('#conferences-body')?.addEventListener('keydown', handleConferencesKeydown);
+  $('#btn-add-conference')?.addEventListener('click', () => {
+    creatingConference = !creatingConference;
+    renderConferencesModal();
+    if (creatingConference) {
+      setTimeout(() => { const el = $('#new-conf-name'); if (el) { el.focus(); el.select(); } }, 30);
+    }
+  });
+
   $('#btn-popout')?.addEventListener('click', openDisplayWindow);
   $('#btn-settings').addEventListener('click', () => openSettings());
   $('#btn-close-settings').addEventListener('click', closeSettings);
@@ -9364,6 +11708,7 @@ function init() {
   });
   $('#panel-body').addEventListener('click', handleSettingsClick);
   $('#panel-body').addEventListener('change', handleSettingsChange);
+  $('#panel-body').addEventListener('focusout', handleSettingsFocusout);
   $('#panel-body').addEventListener('input', handleSettingsInput);
   $('#panel-body').addEventListener('keydown', handleSettingsKeydown);
   $('#panel-body').addEventListener('mousedown', (e) => {
@@ -9394,6 +11739,9 @@ function init() {
     if (e.target.id === 'hist-class-filter') {
       historyClassFilter = e.target.value || 'all';
       renderHistory();
+    } else if (e.target.id === 'hist-sem-filter') {
+      historySemesterFilter = e.target.value || 'all';
+      renderHistory();
     }
   });
 
@@ -9404,16 +11752,26 @@ function init() {
     pendingFocusSetupSel = `[data-set="${newSet.id}"] [data-field="set-name"]`;
     refreshAfterConfigChange({ structural: true });
   });
+  $('#btn-add-semester')?.addEventListener('click', () => {
+    creatingSemester = !creatingSemester;
+    if (creatingSemester) pendingFocusSetupSel = '#new-sem-name';
+    renderSettings();
+  });
   $('#btn-add-class').addEventListener('click', () => {
-    const newCls = { id: uid(), name: 'New class', start: '09:00', durationMin: 60, setId: '', plan: defaultClassPlan() };
+    const sem = activeSemester();
+    const newCls = {
+      id: uid(),
+      name: 'New class',
+      start: '09:00',
+      durationMin: 60,
+      setId: '',
+      semesterId: sem ? sem.id : '',
+      startDate: '',
+      endDate: '',
+      plan: defaultClassPlan(),
+    };
     config.classes.push(newCls);
     pendingFocusSetupSel = `[data-class="${newCls.id}"] [data-field="cls-name"]`;
-    refreshAfterConfigChange({ structural: true });
-  });
-  $('#btn-add-conference').addEventListener('click', () => {
-    const conf = defaultConference(`Senior Conference ${config.conferences.length + 1}`);
-    config.conferences.push(conf);
-    pendingFocusSetupSel = `[data-conf="${conf.id}"] [data-field="sconf-name"]`;
     refreshAfterConfigChange({ structural: true });
   });
 
@@ -9431,7 +11789,7 @@ function init() {
   });
   $('#btn-fullscreen').addEventListener('click', () => {
     if (previewMode.active) exitDatePreview();
-    else if (plannerOpen && currentSession()?.kind === 'class') enterDatePreview(plannerDateKey);
+    else if (plannerOpen && (currentSession()?.kind === 'class' || currentSession()?.kind === 'conference')) enterDatePreview(plannerDateKey);
     else toggleFullscreen();
   });
   $('#btn-theme').addEventListener('click', () => {
@@ -9579,6 +11937,49 @@ function init() {
     if (!prefs.sound) toggleSoundMute({ toast: true });
   });
 
+  $('#mood-level-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-mood-level]');
+    if (!btn) return;
+    prefs.classroomMood = btn.dataset.moodLevel;
+    savePrefs({ sync: true });
+    renderClassroomMoodSettings();
+    renderStage();
+    syncStandbyAmbientLoop();
+    broadcastDisplayState(true);
+    const lbl = MOOD_LEVEL_OPTIONS.find((o) => o.id === prefs.classroomMood)?.label || prefs.classroomMood;
+    showToast(`Classroom mood: ${lbl}`);
+  });
+
+  $('#standby-ambient-picker')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-standby-ambient]');
+    if (!btn) return;
+    prefs.standbyAmbient = btn.dataset.standbyAmbient;
+    savePrefs({ sync: true });
+    renderClassroomMoodSettings();
+    ambientThemeKey = '';
+    syncStandbyAmbientLoop();
+    broadcastDisplayState(true);
+    const lbl = STANDBY_AMBIENT_OPTIONS.find((o) => o.id === prefs.standbyAmbient)?.label || prefs.standbyAmbient;
+    showToast(`Standby backdrop: ${lbl}`);
+  });
+
+  $('#btn-test-celebration')?.addEventListener('click', () => {
+    launchCelebration('test', { broadcast: true, sound: true, bannerText: 'Great session!' });
+  });
+
+  $('#opt-standby-msg')?.addEventListener('change', (e) => {
+    prefs.standbyMessage = e.target.checked;
+    savePrefs({ sync: true });
+    renderStage();
+    broadcastDisplayState(true);
+  });
+
+  $('#opt-final-ten')?.addEventListener('change', (e) => {
+    prefs.finalTenPulse = e.target.checked;
+    savePrefs({ sync: true });
+    broadcastDisplayState(true);
+  });
+
   optAura?.addEventListener('change', () => {
     prefs.phaseAura = optAura.checked;
     savePrefs({ sync: true });
@@ -9618,6 +12019,10 @@ function init() {
   });
 
   $('#class-chips').addEventListener('click', (e) => {
+    if (e.target.closest('[data-open-semesters]')) {
+      openSettings({ tab: 'schedule' });
+      return;
+    }
     const chip = e.target.closest('[data-session]');
     if (!chip) return;
     switchToSessionById(chip.dataset.session);
@@ -9643,6 +12048,16 @@ function init() {
       } else if (!e.target.closest('input, select, textarea') && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && settingsTab === 'templates' && plannerUndoStack.length && plannerUndoStack[plannerUndoStack.length - 1].kind === 'template') {
         e.preventDefault();
         performPlannerUndo();
+      }
+      return;
+    }
+    if (!$('#conferences-overlay')?.classList.contains('hidden')) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeConferences();
+      } else if (!e.target.closest('input, select, textarea') && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+        e.preventDefault();
+        closeConferences();
       }
       return;
     }
@@ -9740,17 +12155,26 @@ function init() {
         return;
       }
       togglePlannerDrawer();
+    } else if (k === 'c' || k === 'C') {
+      e.preventDefault();
+      if (previewMode.active) exitDatePreview();
+      openConferences();
     } else if (k === 'q' || k === 'Q') {
       e.preventDefault();
       if (qt.open) {
         if (qtIsPristine()) stopAndCloseQuickTimer();
         else minimizeQuickTimer();
       } else openQuickTimer();
+    } else if (k === 'k' || k === 'K') {
+      if (resolvedMoodLevel() !== 'off') {
+        e.preventDefault();
+        triggerKudos();
+      }
     } else if (k === 'f' || k === 'F') {
       e.preventDefault();
       if (previewMode.active) {
         exitDatePreview();
-      } else if (plannerOpen && currentSession()?.kind === 'class') {
+      } else if (plannerOpen && (currentSession()?.kind === 'class' || currentSession()?.kind === 'conference')) {
         enterDatePreview(plannerDateKey);
       } else {
         toggleFullscreen();
@@ -9766,7 +12190,7 @@ function init() {
     } else if (!e.shiftKey && !previewMode.active) {
       const digit = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
       if (digit) {
-        const sessions = [...sortedClasses(), ...config.conferences];
+        const sessions = [...sortedClasses(), ...visibleTopbarConferences()];
         const target = sessions[Number(digit[1]) - 1];
         if (target) {
           e.preventDefault();
